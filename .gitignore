@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.sssm/
+.agents/rules/token-economizer.md
+.agents/hooks.json
+.agents/mcp_config.json

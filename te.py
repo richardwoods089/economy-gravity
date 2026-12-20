@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""TokenEconomizer (arXiv 2610.22732) + short-context SSSM (arXiv 2611.05306)
+for Antigravity CLI (agy). Stdlib only, no spending, agy unmodified.
+
+State lives outside the repo: $TE_STATE_DIR or
+~/.local/state/token-economizer/<repo-id>/  (state.json, telemetry.jsonl,
+digests/, scratch/). Generated files inside repo: .agents/rules/token-economizer.md,
+.agents/hooks.json (merged), .agents/mcp_config.json (pruned variant, optional),
+.agents/skills/te-*/SKILL.md (multi-step procedures only), .sssm/state.md.
+"""
+import argparse, hashlib, json, math, os, re, shlex, shutil, subprocess, sys, tempfile, time
+from collections import Counter
+from pathlib import Path
+
+VERSION = "1.0.0"
+DEFAULTS = {  # paper Appendix C/F defaults, pre-registered, do not tune per repo
+    "gamma": 0.8, "lambda": 5.0, "need_rate_min": 0.4, "min_exercised": 4,
+    "min_confirms": 3, "beta": 1.25, "budget_percentile": 0.90, "warmup_budget": 30,
+    "kappa": 2.5, "reaudit_every": 5, "propose_every": 5, "propose_first_after": 4,
+    "proposer_max_candidates": 4, "proposer_digest_tasks": 8,
+    "manual_byte_cap": 2000, "rules_budget_tokens": 20000, "rule_file_cap_bytes": 24000,
+    "eocc_threshold_tokens": 24000, "eocc_compact_to_tokens": 18000,
+    "sac_max_iterations": 40, "state_token_cap": 800,
+    "guard_repeat_signature": 3, "guard_dense_errors": 7, "judge_cooldown_turns": 5,
+    "prune_unused_streak": 5, "aux_model": "gemini-helium-low", "aux_effort": "low", "aux_llm": False,
+    "cost_weights": {"input_tokens": 1.0, "cache_read_tokens": 0.1,
+                     "output_tokens": 4.0, "thinking_tokens": 4.0},
+}
+SECRET_RE = re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization|bearer)\b\s*[:=]\s*\S+|\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b")
+def redact(s): return SECRET_RE.sub("<redacted>", str(s))
+def now(): return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+def sha(s): return "sha256:" + hashlib.sha256(str(s).encode()).hexdigest()[:16]
+def est_tokens(text): return max(1, len(str(text)) // 4)
+
+def repo_id(repo): return hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:12]
+def state_dir(repo, override=None):
+    if override: return Path(override)
+    if os.environ.get("TE_STATE_DIR"): return Path(os.environ["TE_STATE_DIR"])
+    return Path.home() / ".local/state/token-economizer" / repo_id(repo)
+
+class Store:
+    def __init__(self, repo, override=None):
+        self.repo = Path(repo).resolve(); self.dir = state_dir(repo, override)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "digests").mkdir(exist_ok=True); (self.dir / "scratch").mkdir(exist_ok=True)
+        self.cfg_path = self.dir / "config.json"; self.state_path = self.dir / "state.json"
+        self.tele_path = self.dir / "telemetry.jsonl"
+        self.cfg = dict(DEFAULTS)
+        if self.cfg_path.exists(): self.cfg.update(json.loads(self.cfg_path.read_text()))
+        self.state = {"version": 1, "repo": str(self.repo), "tasks_completed": 0,
+                      "turns_successful": [], "skills": [], "prunable_units": [], "tasks": []}
+        if self.state_path.exists(): self.state.update(json.loads(self.state_path.read_text()))
+    def save(self):
+        self.cfg_path.write_text(json.dumps(self.cfg, indent=1))
+        tmp = self.state_path.with_suffix(".tmp"); tmp.write_text(json.dumps(self.state, indent=1)); tmp.replace(self.state_path)
+    def log(self, event, **kw):
+        row = {"ts": now(), "event": event, **kw}
+        with open(self.tele_path, "a") as f: f.write(json.dumps(row) + "\n")
+        return row
+    def telemetry(self):
+        if not self.tele_path.exists(): return []
+        out = []
+        for line in self.tele_path.read_text().splitlines():
+            try: out.append(json.loads(line))
+            except json.JSONDecodeError: pass
+        return out
+
+# ---------- micro-skills: evidence, support, activation ----------
+def support(skill, now_idx, cfg):
+    return sum((cfg["gamma"] ** max(0, now_idx - j)) * (1.0 if ev == "confirm" else -cfg["lambda"])
+               for j, ev in skill.get("evidence", []))
+def non_overlapping_confirms(skill):
+    seen, count = set(), 0
+    for files in skill.get("confirm_file_sets", []):
+        fs = set(files)
+        if fs and fs.isdisjoint(seen): count += 1; seen |= fs
+    return count
+def skill_active(skill, now_idx, cfg):
+    if skill.get("status") in ("retired", "rejected", "pending_review"): return False
+    ex = skill.get("exercised", 0)
+    need = skill.get("needed", 0) / ex if ex else 0
+    return (non_overlapping_confirms(skill) >= cfg["min_confirms"] and ex >= cfg["min_exercised"]
+            and need >= cfg["need_rate_min"] and support(skill, now_idx, cfg) > 0)
+def turn_budget(store):
+    cfg, succ = store.cfg, sorted(store.state["turns_successful"])
+    if len(succ) < 5: return cfg["warmup_budget"]
+    p = succ[min(len(succ) - 1, math.ceil(cfg["budget_percentile"] * len(succ)) - 1)]
+    return max(1, round(cfg["beta"] * p))
+def reaudit_due(store):
+    n = store.state["tasks_completed"]
+    return n > 0 and (n + 1) % store.cfg["reaudit_every"] == 0
+
+def render_manual(store):
+    """Manual renderer: one line per active skill, hard byte cap, rules-budget audit."""
+    cfg, idx = store.cfg, store.state["tasks_completed"]
+    active = [s for s in store.state["skills"] if skill_active(s, idx, cfg)]
+    lines = ["---", "trigger: always_on",
+             "description: TokenEconomizer learned manual; read .sssm/state.md first, selective reading only.",
+             "---", "# Token economy (learned, do not edit by hand)",
+             "- Read .sssm/state.md before acting; it is the semantic state. Never re-read full history.",
+             "- Selective reading only: grep/head/sed, never dump whole files or logs into context.",
+             "- One bounded action batch, update .sssm/state.md (goal/done/next/blockers/key facts/files), hand off fresh.",
+             "- Same error signature 3x: stop, note it in state.md, change approach or escalate."]
+    used = []
+    for s in sorted(active, key=lambda s: -support(s, idx, cfg)):
+        line = "- " + " ".join(redact(s["text"]).split())[:220]
+        if len(("\n".join(lines + [line])).encode()) > cfg["manual_byte_cap"]: break
+        lines.append(line); used.append(s["id"])
+    text = "\n".join(lines) + "\n"
+    # audit other always-on rules load
+    other = 0
+    for p in list(store.repo.glob("GEMINI.md")) + list(store.repo.glob("AGENTS.md")) + \
+             list((store.repo / ".agents/rules").glob("*.md")):
+        if p.name != "token-economizer.md" and p.exists(): other += est_tokens(p.read_text(errors="ignore"))
+    total = other + est_tokens(text)
+    warn = total > cfg["rules_budget_tokens"]
+    if warn: store.log("rules_budget_warning", total_tokens_est=total, budget=cfg["rules_budget_tokens"])
+    return text, used, {"manual_bytes": len(text.encode()), "other_rules_tokens_est": other,
+                        "total_rules_tokens_est": total, "demotion_risk": warn}
+
+# ---------- detectors ----------
+def safe_search(pattern, text):
+    if not pattern: return False
+    try: return re.search(pattern, text[:200000], re.I | re.M) is not None
+    except re.error: return False
+def run_detectors(skill, digest_text):
+    d = skill.get("detectors", {})
+    scope = safe_search(d.get("scope"), digest_text) if d.get("scope") else True
+    if not scope: return {"scope": False, "confirm": False, "contradict": False, "need": False}
+    return {"scope": True, "confirm": safe_search(d.get("confirm"), digest_text),
+            "contradict": safe_search(d.get("contradict"), digest_text),
+            "need": safe_search(d.get("need"), digest_text) if d.get("need") else True}
+
+def learn(store, task_id, digest_text, edited_files):
+    idx = store.state["tasks_completed"]
+    for s in store.state["skills"]:
+        if s.get("status") in ("retired", "rejected", "pending_review"): continue
+        r = run_detectors(s, digest_text)
+        if not r["scope"]: continue
+        s["exercised"] = s.get("exercised", 0) + 1
+        if r["need"]: s["needed"] = s.get("needed", 0) + 1
+        if r["confirm"] and not r["contradict"]:
+            s.setdefault("evidence", []).append([idx, "confirm"])
+            s.setdefault("confirm_file_sets", []).append(list(edited_files))
+            s["confirms"] = s.get("confirms", 0) + 1
+        if r["contradict"]:
+            s.setdefault("evidence", []).append([idx, "contradict"])
+            s["contradicts"] = s.get("contradicts", 0) + 1
+        sup = support(s, idx, store.cfg); action = "keep"
+        if r["contradict"] and s.get("high_stakes"): s["status"] = "retired"; action = "retire_high_stakes"
+        elif sup < 0: s["status"] = "retired"; action = "retire_negative_support"
+        elif skill_active(s, idx, store.cfg): s["status"] = "confirmed"; action = "active"
+        store.log("learn", task_id=task_id, skill=s["id"], support=round(sup, 3), action=action, **r)
+
+# ---------- MCP census + pruning ----------
+def mcp_configs(repo):
+    paths = [Path(repo) / ".agents/mcp_config.json", Path.home() / ".gemini/config/mcp_config.json",
+             Path.home() / ".gemini/antigravity-cli/mcp_config.json"]
+    out = []
+    for p in paths:
+        if p.exists() and p.stat().st_size:
+            try: out.append((str(p), json.loads(p.read_text())))
+            except json.JSONDecodeError: out.append((str(p), {"_parse_error": True}))
+    return out
+def census(store, catalog_tools=None):
+    units = {u["unit"]: u for u in store.state["prunable_units"]}
+    found = []
+    for path, cfg in mcp_configs(store.repo):
+        for server, scfg in (cfg.get("mcpServers") or {}).items():
+            tools = scfg.get("enabledTools") or scfg.get("tools") or [None]
+            if isinstance(tools, dict): tools = list(tools)
+            for t in tools:
+                unit = f"mcp:{server}" + (f":{t}" if t else "")
+                found.append({"unit": unit, "kind": "mcp_tool" if t else "mcp_server",
+                              "source": path, "eager": bool((scfg.get("tools") or {}).get(t, {}).get("eager")) if t and isinstance(scfg.get("tools"), dict) else False})
+    for t in catalog_tools or []:
+        found.append({"unit": f"builtin:{t}", "kind": "builtin_tool", "source": "init.tools", "eager": True})
+    for f in found:
+        u = units.setdefault(f["unit"], {"unit": f["unit"], "kind": f["kind"], "ever_called": False,
+                                         "unused_streak": 0, "last_used_task": None, "masked": False})
+        u.update({k: f[k] for k in ("kind", "source", "eager")})
+    store.state["prunable_units"] = list(units.values()); store.save()
+    return found
+def prune_plan(store):
+    """Never mask ever-called units; re-audit task masks nothing."""
+    if reaudit_due(store): return [], True
+    plan = [u["unit"] for u in store.state["prunable_units"]
+            if not u.get("ever_called") and u.get("unused_streak", 0) >= store.cfg["prune_unused_streak"]
+            and u["kind"].startswith("mcp")]
+    return plan, False
+def render_pruned_mcp(store, plan):
+    """Write workspace .agents/mcp_config.json variant with disabledTools/disabled.
+    Built-in tools cannot be pruned black-box; they are reported, never masked."""
+    base = {"mcpServers": {}}
+    ws = store.repo / ".agents/mcp_config.json"
+    if ws.exists() and ws.stat().st_size:
+        try: base = json.loads(ws.read_text())
+        except json.JSONDecodeError: base = {"mcpServers": {}}
+    masked_servers = {u.split(":")[1] for u in plan if u.count(":") == 1}
+    masked_tools = {}
+    for u in plan:
+        parts = u.split(":")
+        if len(parts) == 3: masked_tools.setdefault(parts[1], []).append(parts[2])
+    for server, scfg in (base.get("mcpServers") or {}).items():
+        if server in masked_servers: scfg["disabled"] = True
+        elif scfg.get("disabled") and server not in masked_servers: scfg.pop("disabled", None)
+        if server in masked_tools:
+            scfg["disabledTools"] = sorted(set(scfg.get("disabledTools", [])) | set(masked_tools[server]))
+        elif scfg.get("disabledTools"):
+            scfg.pop("disabledTools", None)  # re-audit / unmask
+    dest = store.repo / ".agents/mcp_config.json"; dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(base, indent=1))
+    for u in store.state["prunable_units"]: u["masked"] = u["unit"] in plan
+    store.log("prune", masked=plan, reaudit=reaudit_due(store)); store.save()
+    return str(dest)
+def record_tool_use(store, tools_used, catalog_tools=None):
+    idx = store.state["tasks_completed"]
+    census(store, catalog_tools)
+    for u in store.state["prunable_units"]:
+        names = {u["unit"], u["unit"].split(":")[-1]}
+        if names & set(tools_used or []):
+            u["ever_called"] = True; u["unused_streak"] = 0; u["last_used_task"] = idx; u["masked"] = False
+        else:
+            u["unused_streak"] = u.get("unused_streak", 0) + 1
+
+# ---------- guard: failure loops ----------
+def error_signature(text):
+    s = re.sub(r"\d+", "#", redact(str(text or "")))
+    s = re.sub(r"/[\w./-]+", "<path>", s)
+    return s.strip()[:160]
+class Guard:
+    """Rule-v1 guard. Redirect once (fresh invocation in headless), abort only on
+    recurrence or kappa*budget strict stall. Judge hook is optional and rare."""
+    def __init__(self, cfg, budget):
+        self.cfg, self.budget = cfg, budget
+        self.sigs, self.errors, self.turns, self.edits = Counter(), 0, 0, 0
+        self.redirected, self.last_judge_turn = False, -999
+    def observe(self, tool=None, error=None, edited=False):
+        if error: self.sigs[error_signature(error)] += 1; self.errors += 1
+        if edited: self.edits += 1
+    def trigger(self):
+        repeated = [s for s, n in self.sigs.items() if n >= self.cfg["guard_repeat_signature"]]
+        if repeated: return "repeat_signature", repeated[0]
+        if self.errors >= self.cfg["guard_dense_errors"] and self.turns >= self.budget:
+            return "dense_errors_over_budget", None
+        if self.turns >= self.budget and self.errors: return "over_budget", None
+        return None, None
+    def strict_stall(self):
+        return self.turns >= self.cfg["kappa"] * self.budget and self.edits == 0 and self.errors > 0
+    def decide(self, judge=None):
+        self.turns += 1
+        if self.strict_stall(): return {"decision": "abort", "trigger": "strict_stall_kappa_budget"}
+        trig, sig = self.trigger()
+        if not trig: return {"decision": "continue"}
+        verdict = "stuck"
+        if judge and self.turns - self.last_judge_turn >= self.cfg["judge_cooldown_turns"]:
+            self.last_judge_turn = self.turns
+            verdict = judge({"trigger": trig, "signature": sig, "turns": self.turns,
+                             "budget": self.budget, "errors": self.errors, "edits": self.edits})
+        if verdict != "stuck": return {"decision": "continue", "trigger": trig, "judge": verdict}
+        if not self.redirected:
+            self.redirected = True; self.sigs.clear(); self.errors = 0
+            return {"decision": "redirect", "trigger": trig, "signature": sig}
+        return {"decision": "abort", "trigger": trig, "signature": sig}
+
+# ---------- agy invocation (runner, proposer, judge) ----------
+def agy_bin():
+    found = shutil.which("agy") or shutil.which("agy.exe")
+    if found: return found
+    for cand in (Path.home() / ".local/bin/agy", Path.home() / ".local/bin/agy.exe"):
+        if cand.exists(): return str(cand)
+    return "agy"
+def run_agy(prompt, repo, model=None, effort=None, mode=None, timeout_s=600, extra=None, env_guard=False):
+    """Fresh stateless print-mode session. Never -c/--conversation: context reset."""
+    cmd = [agy_bin(), "-p", prompt, "--output-format", "stream-json", "--no-server",
+           "--print-timeout", f"{timeout_s}s"]
+    if model: cmd += ["--model", model]
+    if effort: cmd += ["--effort", effort]
+    if mode: cmd += ["--mode", mode]
+    cmd += extra or []
+    env = dict(os.environ); env["TE_AUX"] = "1" if env_guard else env.get("TE_AUX", "")
+    tmpdir = tempfile.mkdtemp(prefix="te-aux-") if env_guard else None
+    cwd = tmpdir or str(repo)
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_s + 30)
+        out, code = p.stdout, p.returncode
+    except subprocess.TimeoutExpired as e:
+        out, code = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), 124
+    if tmpdir: shutil.rmtree(tmpdir, ignore_errors=True)
+    return parse_stream(out), code, round(time.time() - t0, 1)
+def parse_stream(text):
+    """Tolerant stream-json / json parser: usage, turns, tools, errors, catalog."""
+    r = {"usage": {}, "turns": 0, "tools_used": Counter(), "errors": [], "catalog_tools": [],
+         "conversation_id": None, "response": "", "events": 0, "permission_denied": False}
+    def absorb(obj):
+        if not isinstance(obj, dict): return
+        r["events"] += 1
+        u = obj.get("usage") or (obj.get("result") or {}).get("usage") if isinstance(obj.get("result"), dict) else obj.get("usage")
+        if isinstance(u, dict):
+            for k, v in u.items():
+                if isinstance(v, (int, float)): r["usage"][k] = max(r["usage"].get(k, 0), v)
+        r["conversation_id"] = obj.get("conversation_id") or obj.get("conversationId") or r["conversation_id"]
+        if isinstance(obj.get("num_turns"), int): r["turns"] = max(r["turns"], obj["num_turns"])
+        init = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+        tools = init.get("tools") or obj.get("tools")
+        if isinstance(tools, list) and tools and isinstance(tools[0], (str, dict)):
+            r["catalog_tools"] = [t if isinstance(t, str) else t.get("name", "") for t in tools]
+        for key in ("tool", "tool_name", "name"):
+            if obj.get("type") in ("tool_call", "step_update", "tool_use") and obj.get(key):
+                r["tools_used"][str(obj[key])] += 1; break
+        err = obj.get("error") or obj.get("errorMessage")
+        if err: r["errors"].append(str(err)[:500])
+        if "permission" in str(err).lower() and "denied" in str(err).lower(): r["permission_denied"] = True
+        resp = obj.get("response") or obj.get("result") if isinstance(obj.get("result"), str) else obj.get("response")
+        if isinstance(resp, str) and resp: r["response"] = resp
+        for v in obj.values():
+            if isinstance(v, dict): absorb(v)
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line: continue
+        try: absorb(json.loads(line))
+        except json.JSONDecodeError:
+            if line: r["response"] = (r["response"] + "\n" + line).strip()
+    if not r["turns"]: r["turns"] = max(1, sum(r["tools_used"].values()))
+    r["tools_used"] = dict(r["tools_used"])
+    return r
+def weighted_cost(usage, cfg):
+    c = sum(usage.get(k, 0) * w for k, w in cfg["cost_weights"].items())
+    if not c and usage.get("total_tokens"): c = usage["total_tokens"]
+    return round(c, 1)
+
+def aux_call(store, prompt, purpose, task_id):
+    """Proposer/judge cheap-model call, isolated cwd, overhead charged to task."""
+    if os.environ.get("TE_AUX") == "1": return None, {}
+    r, code, wall = run_agy(prompt, store.repo, model=store.cfg.get("aux_model"),
+                            effort=store.cfg.get("aux_effort", "low"), mode="plan",
+                            timeout_s=180, env_guard=True)
+    store.log("aux_call", task_id=task_id, purpose=purpose, usage=r["usage"],
+              cost=weighted_cost(r["usage"], store.cfg), wall_s=wall, exit_code=code)
+    return r["response"], r["usage"]
+
+def judge_fn(store, task_id, use_llm=False):
+    def judge(ctx):
+        if not use_llm: return "stuck"  # rule-v1
+        resp, _ = aux_call(store, "Coding agent trace summary: " + json.dumps(ctx) +
+                           "\nReply exactly STUCK or PROGRESSING. Repetition is common in successes; "
+                           "uncertain means PROGRESSING.", "judge", task_id)
+        return "stuck" if resp and resp.strip().upper().startswith("STUCK") else "progressing"
+    return judge
+
+# ---------- proposer + human review ----------
+def propose(store, task_id, use_llm=False):
+    digests = sorted((store.dir / "digests").glob("*.txt"))[-store.cfg["proposer_digest_tasks"]:]
+    text = "\n".join(redact(p.read_text(errors="ignore"))[:4000] for p in digests)
+    candidates = []
+    if use_llm and text:
+        resp, _ = aux_call(store,
+            "From these coding-task digests, propose at most %d repo-specific micro-skills. "
+            "JSON list only: [{\"text\":\"one line instruction\",\"scope\":\"regex\",\"confirm\":\"regex matching a SUCCESS marker, never mere attempt\",\"contradict\":\"regex\",\"need\":\"regex\",\"high_stakes\":false}]. "
+            "Each needs evidence in 2+ digests. No URLs, no secrets.\n" % store.cfg["proposer_max_candidates"] + text,
+            "proposer", task_id)
+        m = re.search(r"\[.*\]", resp or "", re.S)
+        if m:
+            try: candidates = json.loads(m.group(0))
+            except json.JSONDecodeError: candidates = []
+    else:  # offline heuristic proposer: repeated successful command templates
+        cmds = Counter(re.findall(r"(?m)^CMD:\s*(.+)$", text))
+        for cmd, n in cmds.most_common(store.cfg["proposer_max_candidates"]):
+            if n >= 2:
+                base = cmd.split()[0]
+                candidates.append({"text": f"Use `{cmd[:120]}` in this repo; it succeeded repeatedly.",
+                                   "scope": re.escape(base), "confirm": re.escape(cmd[:60]) + r".*(passed|ok|success)",
+                                   "contradict": r"(error|failed|not found)", "need": re.escape(base),
+                                   "high_stakes": False})
+    added = []
+    for c in candidates[:store.cfg["proposer_max_candidates"]]:
+        if not c.get("text") or len(c["text"]) > 240: continue
+        sid = "ms-" + hashlib.sha256(c["text"].encode()).hexdigest()[:8]
+        if any(s["id"] == sid for s in store.state["skills"]): continue  # never reactivate same id
+        store.state["skills"].append({"id": sid, "text": redact(c["text"]), "status": "pending_review",
+            "high_stakes": bool(c.get("high_stakes")), "evidence": [], "confirm_file_sets": [],
+            "exercised": 0, "needed": 0, "confirms": 0, "contradicts": 0,
+            "detectors": {k: c.get(k, "") for k in ("scope", "confirm", "contradict", "need")}})
+        added.append(sid); store.log("propose", task_id=task_id, skill=sid, status="pending_review")
+    store.save(); return added
+
+# ---------- semantic state (SSSM) ----------
+STATE_TEMPLATE = "# Semantic state\nGoal: {goal}\nDone: -\nNext action: -\nBlockers: -\nKey facts: -\nFiles touched: -\n"
+def state_path(repo): return Path(repo) / ".sssm/state.md"
+def ensure_state(repo, goal=""):
+    p = state_path(repo); p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists(): p.write_text(STATE_TEMPLATE.format(goal=goal or "(fill)"))
+    elif goal:
+        text = p.read_text()
+        text = re.sub(r"(?m)^Goal:.*$", "Goal: " + " ".join(goal.split())[:200], text, count=1) \
+            if re.search(r"(?m)^Goal:", text) else STATE_TEMPLATE.format(goal=goal[:200])
+        p.write_text(text)
+    return p
+def compact_state(repo, cap_tokens=800):
+    p = ensure_state(repo); text = p.read_text()
+    if est_tokens(text) <= cap_tokens: return text, False
+    keep, seen = [], set()
+    for line in text.splitlines():
+        k = line.split(":")[0].strip().lower()
+        if k in ("goal", "next action", "blockers") or line.startswith("#"):
+            keep.append(line[:300])
+        elif k in ("done", "key facts", "files touched") and k not in seen:
+            keep.append(line[:300]); seen.add(k)
+    out = "\n".join(keep) + "\n"
+    while est_tokens(out) > cap_tokens and len(out) > 200: out = out[:int(len(out) * 0.9)]
+    p.write_text(out); return out, True
+
+# ---------- hooks ----------
+def hook_main(store, payload):
+    """Deterministic, fast, no model call. Heartbeat every event (hooks fail open)."""
+    event = payload.get("hookEventName") or payload.get("event") or "unknown"
+    conv = payload.get("conversationId") or payload.get("conversation_id") or "unknown"
+    scratch = store.dir / "scratch" / (re.sub(r"[^\w-]", "_", str(conv)) + ".json")
+    counters = {"invocations": 0, "tools": 0, "errors": 0, "sigs": {}, "redirected": False, "edits": 0}
+    if scratch.exists():
+        try: counters.update(json.loads(scratch.read_text()))
+        except json.JSONDecodeError: pass
+    store.log("heartbeat", hook_event=event, conversation_id=conv)
+    out = {}
+    tool = payload.get("toolName") or payload.get("tool") or ""
+    if event == "PostToolUse":
+        counters["tools"] += 1
+        err = payload.get("error")
+        if err:
+            counters["errors"] += 1
+            sig = error_signature(err); counters["sigs"][sig] = counters["sigs"].get(sig, 0) + 1
+        args = json.dumps(payload.get("args") or payload.get("toolInput") or {})
+        if re.search(r"(edit|write|create|patch)", str(tool), re.I): counters["edits"] += 1
+        store.log("tool_call", conversation_id=conv, tool=tool, args_hash=sha(args),
+                  error=bool(err), failure_signature=error_signature(err) if err else None)
+    elif event == "PreToolUse":
+        sig_counts = counters.get("sigs", {})
+        if counters.get("redirected") and any(n >= store.cfg["guard_repeat_signature"] + 2 for n in sig_counts.values()):
+            out = {"decision": "deny", "reason": "TokenEconomizer: repeated failing loop after redirect; change approach."}
+    elif event == "PreInvocation":
+        counters["invocations"] += 1
+        budget = turn_budget(store)
+        repeated = [s for s, n in counters["sigs"].items() if n >= store.cfg["guard_repeat_signature"]]
+        strict = counters["invocations"] >= store.cfg["kappa"] * budget and counters["edits"] == 0 and counters["errors"] > 0
+        if strict:
+            out = {"terminationBehavior": "terminate",
+                   "errorMessage": "TokenEconomizer strict stall: kappa*budget, no edits, repeated errors."}
+            store.log("guard", conversation_id=conv, decision="abort", trigger="strict_stall")
+        elif repeated and not counters["redirected"]:
+            counters["redirected"] = True
+            out = {"injectSteps": [{"systemMessage": {"text":
+                   "TokenEconomizer redirect: same failure repeated. Stop that approach, "
+                   "re-read .sssm/state.md, try a different route or escalate."}}]}
+            store.log("guard", conversation_id=conv, decision="redirect", trigger="repeat_signature")
+        elif repeated and counters["redirected"] and counters["invocations"] >= budget:
+            out = {"terminationBehavior": "terminate",
+                   "errorMessage": "TokenEconomizer: failure loop recurred after redirect."}
+            store.log("guard", conversation_id=conv, decision="abort", trigger="recurred_after_redirect")
+    elif event == "Stop":
+        store.log("task_stop", conversation_id=conv, counters={k: counters[k] for k in
+                  ("invocations", "tools", "errors", "edits") if k in counters})
+    scratch.write_text(json.dumps(counters))
+    return out
+
+# ---------- install / prepare / run / finish ----------
+def install(store, with_mcp=True):
+    repo = store.repo; agents = repo / ".agents"; (agents / "rules").mkdir(parents=True, exist_ok=True)
+    text, used, audit = render_manual(store)
+    (agents / "rules/token-economizer.md").write_text(text)
+    ensure_state(repo)
+    hook_cmd = " ".join(shlex.quote(x) for x in [sys.executable, str(Path(__file__).resolve()),
+                        "hook", "--repo", str(repo), "--state-dir", str(store.dir)])
+    hooks_path = agents / "hooks.json"; hooks = {}
+    if hooks_path.exists():
+        try: hooks = json.loads(hooks_path.read_text())
+        except json.JSONDecodeError: hooks = {}
+    hooks["te-telemetry"] = {
+        "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd, "timeout": 5}]}],
+        "Stop": [{"type": "command", "command": hook_cmd, "timeout": 5}]}
+    hooks["te-guard"] = {
+        "PreInvocation": [{"type": "command", "command": hook_cmd, "timeout": 10}],
+        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd, "timeout": 5}]}]}
+    hooks_path.write_text(json.dumps(hooks, indent=1))
+    for name, desc, body in [
+        ("te-semantic-state", "Short-context compaction / SSSM handoff for long tasks.",
+         "Maintain .sssm/state.md bounded (~800 tokens): Goal/Done/Next/Blockers/Key facts/Files. "
+         "Compact at ~24k context tokens or ~15 tool calls: rewrite state, fresh session with task+state only."),
+        ("te-token-economizer", "Experience-driven cost control at task start/end and when stuck.",
+         "Manual in .agents/rules/token-economizer.md is learned; follow it. Same error 3x: change approach.")]:
+        d = agents / "skills" / name; d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n")
+    census(store); plan, reaudit = prune_plan(store)
+    mcp_path = render_pruned_mcp(store, plan) if with_mcp and (plan or reaudit) else None
+    exclude = repo / ".git/info/exclude"
+    if exclude.parent.exists():
+        cur = exclude.read_text() if exclude.exists() else ""
+        for pat in (".agents/rules/token-economizer.md", ".agents/hooks.json", ".agents/mcp_config.json", ".sssm/"):
+            if pat not in cur: cur += pat + "\n"
+        exclude.write_text(cur)
+    store.save(); store.log("install", manual_skills=used, audit=audit, prune_plan=plan, reaudit=reaudit)
+    return {"manual": str(agents / "rules/token-economizer.md"), "hooks": str(hooks_path),
+            "state": str(state_path(repo)), "state_dir": str(store.dir), "manual_skills": used,
+            "audit": audit, "prune_plan": plan, "reaudit": reaudit, "mcp_config": mcp_path,
+            "budget_turns": turn_budget(store)}
+
+def prepare(store):
+    info = install(store)
+    return {**info, "task_index": store.state["tasks_completed"] + 1}
+
+def finish_task(store, task_id, success, turns, usage, tools_used, catalog, digest, edited_files,
+                redirects=0, aborts=0, wall_s=0, exit_code=0, arm="te", check_cmd=None):
+    idx = store.state["tasks_completed"] + 1
+    (store.dir / "digests" / f"{task_id}.txt").write_text(redact(digest)[:20000])
+    record_tool_use(store, tools_used, catalog)
+    learn(store, task_id, digest, edited_files)
+    store.state["tasks_completed"] = idx
+    if success: store.state["turns_successful"].append(turns)
+    aux_cost = sum(r.get("cost", 0) for r in store.telemetry()
+                   if r.get("event") == "aux_call" and r.get("task_id") == task_id)
+    rec = {"task_id": task_id, "index": idx, "arm": arm, "success": bool(success), "turns": turns,
+           "usage": usage, "cost": weighted_cost(usage, store.cfg), "aux_cost": aux_cost,
+           "total_cost": round(weighted_cost(usage, store.cfg) + aux_cost, 1),
+           "tools_used": tools_used, "redirects": redirects, "aborts": aborts,
+           "wall_s": wall_s, "exit_code": exit_code, "check_cmd": check_cmd}
+    store.state["tasks"].append(rec); store.save()
+    store.log("task_end", **rec)
+    proposed = []
+    if idx >= store.cfg["propose_first_after"] and idx % store.cfg["propose_every"] == 0:
+        proposed = propose(store, task_id, use_llm=bool(store.cfg.get("aux_llm")))
+        rec["aux_cost"] = sum(r.get("cost", 0) for r in store.telemetry()
+                              if r.get("event") == "aux_call" and r.get("task_id") == task_id)
+        rec["total_cost"] = round(rec["cost"] + rec["aux_cost"], 1)
+        store.state["tasks"][-1] = rec; store.save()
+    install(store)  # write next-task manual/hooks/prune
+    return {**rec, "proposed_pending_review": proposed}
+
+def run_task(store, task, task_id, model=None, effort=None, mode="accept-edits",
+             regime="eocc", check_cmd=None, max_iterations=None, use_judge_llm=False, arm="te"):
+    """SAC: one action batch per fresh context. EoCC: fresh session per epoch,
+    compact state at threshold. Guard redirect = terminate + fresh invocation."""
+    info = prepare(store) if arm == "te" else {"budget_turns": turn_budget(store)}
+    budget = info["budget_turns"]; guard = Guard(store.cfg, budget)
+    judge = judge_fn(store, task_id, use_judge_llm)
+    ensure_state(store.repo, goal=task[:200])
+    store.log("task_start", task_id=task_id, arm=arm, regime=regime, budget_turns=budget,
+              manual_skills=info.get("manual_skills", []), reaudit=info.get("reaudit", False))
+    total_usage, tools, errors_all, catalog = Counter(), Counter(), [], []
+    redirects = aborts = turns = 0; wall = 0.0; code = 0; response = ""
+    iters = max_iterations or (store.cfg["sac_max_iterations"] if regime == "sac" else 6)
+    epoch_tokens = 0
+    for epoch in range(iters):
+        state_text, _ = compact_state(store.repo, store.cfg["state_token_cap"])
+        if regime == "sac":
+            prompt = (f"Task: {task}\nSemantic state:\n{state_text}\nDo ONE bounded action batch only. "
+                      "Update .sssm/state.md. End with exactly DONE if task complete, else NEXT: <next action>.")
+        else:
+            prompt = (f"Task: {task}\nSemantic state:\n{state_text}\nWork until done or blocked. "
+                      "Update .sssm/state.md. End with exactly DONE if complete, else NEXT: <next action>.")
+        if redirects: prompt += "\nRedirect: previous approach looped on failures. Use a different route."
+        r, code, w = run_agy(prompt, store.repo, model=model, effort=effort, mode=mode)
+        wall += w; response = r["response"]; catalog = r["catalog_tools"] or catalog
+        for k, v in r["usage"].items(): total_usage[k] += v
+        epoch_tokens += r["usage"].get("total_tokens", sum(r["usage"].values()))
+        tools.update(r["tools_used"]); turns += r["turns"]
+        for e in r["errors"]: guard.observe(error=e); errors_all.append(e)
+        guard.turns = max(0, turns - 1)
+        try:
+            edited_now = subprocess.run(["git", "-C", str(store.repo), "status", "--porcelain"],
+                                        capture_output=True, text=True, timeout=30).stdout.strip()
+        except Exception: edited_now = ""
+        if edited_now: guard.observe(edited=True)
+        decision = guard.decide(judge) if arm == "te" else {"decision": "continue"}
+        store.log("epoch", task_id=task_id, epoch=epoch, turns=r["turns"], usage=r["usage"],
+                  decision=decision, permission_denied=r["permission_denied"])
+        if decision["decision"] == "redirect":
+            redirects += 1; epoch_tokens = 0; continue
+        if decision["decision"] == "abort":
+            aborts += 1; break
+        if re.search(r"(?m)^DONE\s*$", response):
+            break
+        if regime == "eocc" and not re.search(r"(?m)^NEXT:", response):
+            break
+        if epoch_tokens >= store.cfg["eocc_threshold_tokens"]: epoch_tokens = 0  # EoCC reset next epoch
+    success, check_out = False, ""
+    if check_cmd:
+        p = subprocess.run(check_cmd, shell=True, cwd=store.repo, capture_output=True, text=True, timeout=900)
+        success, check_out = p.returncode == 0, (p.stdout + p.stderr)[-4000:]
+    else:
+        success = bool(re.search(r"(?m)^DONE\s*$", response)) and not aborts
+    edited = []
+    try:
+        edited = subprocess.run(["git", "-C", str(store.repo), "diff", "--name-only"],
+                                capture_output=True, text=True, timeout=30).stdout.split()
+    except Exception: pass
+    digest = "\n".join([f"TOOL: {t}" for t in tools] + ([f"CMD: {check_cmd}"] if check_cmd else []) + errors_all + [check_out, response[-2000:]])
+    rec = finish_task(store, task_id, success, turns, dict(total_usage), dict(tools), catalog,
+                      digest, edited, redirects, aborts, round(wall, 1), code, arm, check_cmd)
+    return {**rec, "response_tail": response[-500:]}
+
+# ---------- eval A/B ----------
+def eval_report(store):
+    arms = {}
+    for t in store.state["tasks"]:
+        a = arms.setdefault(t.get("arm", "te"), {"tasks": 0, "success": 0, "cost": 0.0, "turns": 0})
+        a["tasks"] += 1; a["success"] += bool(t["success"]); a["cost"] += t.get("total_cost", 0); a["turns"] += t["turns"]
+    out = {"arms": arms, "note": "Controller overhead charged in total_cost. <20 tasks/arm = smoke, no % claim."}
+    if "default" in arms and "te" in arms and arms["default"]["cost"]:
+        out["cost_change_pct"] = round(100 * ((arms["te"]["cost"]/max(1,arms["te"]["tasks"])) / (arms["default"]["cost"]/max(1,arms["default"]["tasks"])) - 1), 1)
+        out["success_delta_pp"] = round(100 * (arms["te"]["success"] / max(1, arms["te"]["tasks"])
+                                               - arms["default"]["success"] / max(1, arms["default"]["tasks"])), 1)
+    # cumulative by position, paper Fig 5b style
+    out["cumulative"] = [{"index": t["index"], "arm": t.get("arm"), "cum_cost": round(sum(
+        x.get("total_cost", 0) for x in store.state["tasks"] if x.get("arm") == t.get("arm") and x["index"] <= t["index"]), 1)}
+        for t in store.state["tasks"]]
+    return out
+
+SMOKE_CHECKLIST = [
+    "1 stream-json run: usage fields + overlap semantics (input vs cache_read, output vs thinking), init.tools catalog size, conversation_id, subagent roll-up",
+    "Rules frontmatter trigger:always_on actually inlines; missing trigger discard; demotion under 20k-token budget",
+    "Custom agent tools: narrowing with/without excludeDefaultComponents (built-in pruning candidate)",
+    "MCP per-tool disabledTools/eager + lazy loading + workspace .agents/mcp_config.json honoured",
+    "Hook run: heartbeats present, PostToolUse error field, PreInvocation injectSteps persistence, transcript flush timing",
+    "Headless permission auto-deny signal visible (empty output trap); allow-rule or mode pinned",
+    "Fresh -p session = context reset (no -c); redirect epoch discards failed history",
+    "Manual byte cap + total rules audit; state.md stays <=800 tokens after compaction",
+    "Guard: repeat signature redirects once, recurrence aborts, strict stall at 2.5x budget",
+    "Eval arms pinned model/effort/mode, --no-server, check command success, overhead charged",
+]
+def smoke(store, live=False):
+    checks = []
+    def add(name, ok, detail=""): checks.append({"check": name, "ok": bool(ok), "detail": detail})
+    add("agy on PATH", bool(shutil.which("agy") or Path(agy_bin()).exists()), agy_bin())
+    if Path(agy_bin()).exists():
+        v = subprocess.run([agy_bin(), "--version"], capture_output=True, text=True, timeout=30)
+        add("agy version", v.returncode == 0, (v.stdout + v.stderr).strip()[:80])
+        h = subprocess.run([agy_bin(), "--help"], capture_output=True, text=True, timeout=30)
+        for flag in ("--output-format", "--effort", "--mode", "--no-server", "--print-timeout"):
+            add(f"flag {flag}", flag in (h.stdout + h.stderr))
+    info = install(store)
+    add("manual rendered under cap", info["audit"]["manual_bytes"] <= store.cfg["manual_byte_cap"], str(info["audit"]))
+    add("hooks.json valid", bool(json.loads(Path(info["hooks"]).read_text())))
+    out = hook_main(store, {"hookEventName": "PostToolUse", "conversationId": "smoke", "toolName": "run_command", "error": "boom 123"})
+    add("hook heartbeat + telemetry", any(r.get("event") == "heartbeat" for r in store.telemetry()))
+    found = census(store); add("mcp census ran", True, f"{len(found)} units")
+    if live:
+        r, code, wall = run_agy("Reply exactly OK. Do not use tools.", store.repo, effort="low", mode="plan", timeout_s=120)
+        add("live stream-json usage", bool(r["usage"]) or "OK" in r["response"], json.dumps(r["usage"]))
+        add("live catalog init.tools", bool(r["catalog_tools"]), f"{len(r['catalog_tools'])} tools")
+    return {"checks": checks, "checklist": SMOKE_CHECKLIST,
+            "passed": sum(c["ok"] for c in checks), "total": len(checks)}
+
+def uninstall(store, purge_state=False):
+    repo = store.repo; removed = []
+    for rel in (".agents/rules/token-economizer.md", ".agents/skills/te-semantic-state/SKILL.md",
+                ".agents/skills/te-token-economizer/SKILL.md"):
+        f = repo / rel
+        if f.exists(): f.unlink(); removed.append(rel)
+    hooks_path = repo / ".agents/hooks.json"
+    if hooks_path.exists():
+        try:
+            hooks = json.loads(hooks_path.read_text())
+            for k in ("te-telemetry", "te-guard"): hooks.pop(k, None)
+            if hooks: hooks_path.write_text(json.dumps(hooks, indent=1))
+            else: hooks_path.unlink(); removed.append(".agents/hooks.json")
+        except json.JSONDecodeError: pass
+    # .agents/mcp_config.json and .sssm/state.md are user-visible data: keep, report only
+    if purge_state and store.dir.exists():
+        shutil.rmtree(store.dir); removed.append(str(store.dir))
+    return {"removed": removed, "kept": [".agents/mcp_config.json (review manually)",
+            ".sssm/state.md (your semantic state)", str(store.dir) + " (learned state, unless --purge-state)"]}
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="te", description=__doc__)
+    p.add_argument("--repo", default="."); p.add_argument("--state-dir")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("install"); u=sub.add_parser("uninstall"); u.add_argument("--purge-state", action="store_true"); sub.add_parser("brief"); sub.add_parser("census")
+    sub.add_parser("prune"); sub.add_parser("eval"); sub.add_parser("report")
+    s = sub.add_parser("smoke"); s.add_argument("--live", action="store_true")
+    s = sub.add_parser("hook")
+    s = sub.add_parser("run"); s.add_argument("task"); s.add_argument("--task-id", default=None)
+    s.add_argument("--model"); s.add_argument("--effort"); s.add_argument("--mode", default="accept-edits")
+    s.add_argument("--regime", choices=["sac", "eocc"], default="eocc"); s.add_argument("--check-cmd")
+    s.add_argument("--arm", default="te"); s.add_argument("--judge-llm", action="store_true")
+    s.add_argument("--max-iterations", type=int)
+    s = sub.add_parser("finish"); s.add_argument("--task-id", required=True)
+    s.add_argument("--success", type=int, required=True); s.add_argument("--turns", type=int, default=0)
+    s.add_argument("--tokens", type=int, default=0); s.add_argument("--digest-file")
+    s.add_argument("--tools-used", nargs="*", default=[]); s.add_argument("--edited-files", nargs="*", default=[])
+    s = sub.add_parser("propose"); s.add_argument("--llm", action="store_true")
+    s = sub.add_parser("review"); s.add_argument("action", choices=["list", "approve", "reject"])
+    s.add_argument("skill_id", nargs="?")
+    s = sub.add_parser("seed-skill"); s.add_argument("text"); s.add_argument("--scope", default="")
+    s.add_argument("--confirm", default=""); s.add_argument("--contradict", default="error|failed")
+    s.add_argument("--need", default=""); s.add_argument("--high-stakes", action="store_true")
+    s = sub.add_parser("config"); s.add_argument("--set", nargs="*", default=[])
+    a = p.parse_args(argv)
+    store = Store(a.repo, a.state_dir)
+    if a.cmd == "install": print(json.dumps(install(store), indent=1))
+    elif a.cmd == "uninstall": print(json.dumps(uninstall(store, a.purge_state), indent=1))
+    elif a.cmd == "brief":
+        text, used, audit = render_manual(store); plan, reaudit = prune_plan(store)
+        print(json.dumps({"activate_micro_skills": used, "prune_mcp": plan, "reaudit_due": reaudit,
+                          "turn_budget": turn_budget(store), "audit": audit,
+                          "pending_review": [s["id"] for s in store.state["skills"] if s.get("status") == "pending_review"]}, indent=1))
+    elif a.cmd == "census": print(json.dumps(census(store), indent=1))
+    elif a.cmd == "prune":
+        census(store); plan, reaudit = prune_plan(store)
+        print(json.dumps({"masked": plan, "reaudit": reaudit, "mcp_config": render_pruned_mcp(store, plan)}, indent=1))
+    elif a.cmd == "hook":
+        try: payload = json.loads(sys.stdin.read() or "{}")
+        except json.JSONDecodeError: payload = {}
+        if not isinstance(payload, dict): payload = {}
+        if os.environ.get("TE_AUX") == "1": print("{}"); return 0
+        try: print(json.dumps(hook_main(store, payload)))
+        except Exception: print("{}")  # hooks fail open
+    elif a.cmd == "run":
+        tid = a.task_id or f"t-{store.state['tasks_completed'] + 1:04d}"
+        print(json.dumps(run_task(store, a.task, tid, a.model, a.effort, a.mode, a.regime,
+                                  a.check_cmd, a.max_iterations, a.judge_llm, a.arm), indent=1))
+    elif a.cmd == "finish":
+        digest = Path(a.digest_file).read_text(errors="ignore") if a.digest_file else ""
+        print(json.dumps(finish_task(store, a.task_id, bool(a.success), a.turns,
+                                     {"total_tokens": a.tokens}, {t: 1 for t in a.tools_used}, [],
+                                     digest, a.edited_files), indent=1))
+    elif a.cmd == "propose": print(json.dumps({"proposed_pending_review": propose(store, "manual", a.llm)}, indent=1))
+    elif a.cmd == "review":
+        if a.action == "list":
+            print(json.dumps([s for s in store.state["skills"] if s.get("status") == "pending_review"], indent=1))
+        else:
+            if not any(s["id"] == a.skill_id for s in store.state["skills"]):
+                print("unknown skill", a.skill_id); return 2
+            for s in store.state["skills"]:
+                if s["id"] == a.skill_id:
+                    s["status"] = "candidate" if a.action == "approve" else "rejected"
+                    store.log("review", skill=s["id"], action=a.action)
+            store.save(); install(store); print(a.action, a.skill_id)
+    elif a.cmd == "seed-skill":
+        sid = "ms-" + hashlib.sha256(a.text.encode()).hexdigest()[:8]
+        if not any(s["id"] == sid for s in store.state["skills"]):
+            store.state["skills"].append({"id": sid, "text": a.text, "status": "candidate",
+                "high_stakes": a.high_stakes, "evidence": [], "confirm_file_sets": [], "exercised": 0,
+                "needed": 0, "confirms": 0, "contradicts": 0,
+                "detectors": {"scope": a.scope, "confirm": a.confirm, "contradict": a.contradict, "need": a.need}})
+            store.save()
+        print(sid)
+    elif a.cmd == "config":
+        for kv in a.set:
+            k, _, v = kv.partition("=")
+            try: store.cfg[k] = json.loads(v)
+            except json.JSONDecodeError: store.cfg[k] = v
+        store.save(); print(json.dumps(store.cfg, indent=1))
+    elif a.cmd in ("eval", "report"): print(json.dumps(eval_report(store), indent=1))
+    elif a.cmd == "smoke": print(json.dumps(smoke(store, a.live), indent=1))
+    return 0
+if __name__ == "__main__": sys.exit(main())
