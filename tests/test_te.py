@@ -1,5 +1,7 @@
-import json, os, sys, tempfile, unittest
+import contextlib, io, json, os, sys, tempfile, time, unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import te
 
@@ -91,5 +93,139 @@ class T(unittest.TestCase):
         self.assertEqual(te.turn_budget(self.store), 30)
         self.store.state["turns_successful"] = [10, 10, 10, 10, 20]
         self.assertEqual(te.turn_budget(self.store), 25)
+
+    def test_coin_toggle_config_env_flag(self):
+        self.assertTrue(te.DEFAULTS["coin"])
+        self.assertTrue(te.coin_enabled(self.store))
+        # Config toggle via CLI
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir), "config", "--set", "coin=false"])
+        reloaded = te.Store(self.repo, str(self.store.dir))
+        self.assertFalse(reloaded.cfg["coin"])
+        self.assertFalse(te.coin_enabled(reloaded))
+        # Re-enable in config, then test TE_COIN env values
+        reloaded.cfg["coin"] = True
+        reloaded.save()
+        for val in ("0", "off", "false", "no", "OFF", "False"):
+            with mock.patch.dict(os.environ, {"TE_COIN": val}):
+                self.assertFalse(te.coin_enabled(reloaded), f"TE_COIN={val} should disable coin")
+        # CLI --no-coin flag
+        self.assertFalse(te.coin_enabled(reloaded, no_coin=True))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir), "coin", "--no-coin"])
+        self.assertEqual(rc, 0)
+        self.assertIn("disabled", buf.getvalue().lower())
+        self.assertNotIn("LOWGRAV SAVED", buf.getvalue())
+
+    def test_coin_savings_seeded(self):
+        # Empty store -> 0 with honest basis note
+        empty = te.coin_savings(self.store)
+        self.assertEqual(empty["session_est"], 0)
+        self.assertEqual(empty["total_est"], 0)
+        self.assertTrue(empty["basis"])
+
+        # Per-task baseline vs actual with dates (today vs older) + clamping at 0
+        today = time.strftime("%Y-%m-%d")
+        self.store.state["tasks"] = [
+            {"task_id": "t1", "arm": "te", "ts": "2025-01-01T10:00:00+0000",
+             "baseline_tokens": 2000, "usage": {"total_tokens": 1200}},  # saved 800 (older)
+            {"task_id": "t2", "arm": "te", "ts": f"{today}T11:00:00+0000",
+             "baseline_tokens": 1500, "usage": {"total_tokens": 1000}},  # saved 500 (today)
+            {"task_id": "t3", "arm": "te", "ts": f"{today}T12:00:00+0000",
+             "baseline_tokens": 1000, "usage": {"total_tokens": 1400}},  # actual > baseline -> 0
+        ]
+        s = te.coin_savings(self.store)
+        self.assertEqual(s["session_est"], 500)
+        self.assertEqual(s["total_est"], 1300)
+        self.assertIn("baseline_vs_actual", s["basis"])
+
+        # A/B arms without dates -> session = last task, total = all
+        self.store.state["tasks"] = [
+            {"task_id": "d1", "arm": "default", "usage": {"total_tokens": 4000}},
+            {"task_id": "t1", "arm": "te", "usage": {"total_tokens": 3000}},  # saved 1000
+            {"task_id": "t2", "arm": "te", "usage": {"total_tokens": 3600}},  # saved 400 (last)
+        ]
+        s_ab = te.coin_savings(self.store)
+        self.assertEqual(s_ab["session_est"], 400)
+        self.assertEqual(s_ab["total_est"], 1400)
+        self.assertIn("baseline_vs_actual", s_ab["basis"])
+
+        # Conservative mechanism estimate (no baseline)
+        self.store.state["tasks"] = [
+            {"task_id": "m1", "arm": "te", "turns": 5, "redirects": 1, "aborts": 0, "usage": {"total_tokens": 2000}},
+        ]
+        s_mech = te.coin_savings(self.store)
+        self.assertEqual(s_mech["session_est"], 500)
+        self.assertEqual(s_mech["total_est"], 500)
+        self.assertIn("conservative", s_mech["basis"].lower())
+
+    def test_coin_estimate_labeling_and_snapshot_no_color(self):
+        plain = te.render_coin(120, 4500, color=False)
+        expected = "\n".join([
+            "  \u2584\u2584\u2588\u2588\u2588\u2588\u2588\u2588\u2584\u2584  ",
+            " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 ",
+            "\u2588\u2588\u2588\u2588      \u2588\u2588\u2588\u2588   LOWGRAV SAVED",
+            "\u2588\u2588\u2588\u2588\u2588\u2588  \u2588\u2588\u2588\u2588\u2588\u2588   est. 120 tokens this session",
+            "\u2588\u2588\u2588\u2588\u2588\u2588  \u2588\u2588\u2588\u2588\u2588\u2588   est. 4,500 tokens total",
+            " \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588 ",
+            "  \u2580\u2580\u2588\u2588\u2588\u2588\u2588\u2588\u2580\u2580  ",
+        ])
+        self.assertEqual(plain, expected)
+        self.assertNotIn("\033[", plain)
+        self.assertNotIn("$", plain)
+        colored = te.render_coin(120, 4500, color=True)
+        self.assertIn("\033[38;5;220m", colored)
+        self.assertIn("est. 120 tokens this session", colored)
+        self.assertIn("est. 4,500 tokens total", colored)
+
+    def test_coin_svg_t_and_crisp_edges(self):
+        svg_path = Path(self.tmp.name) / "coin.svg"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                          "coin", "--svg", str(svg_path)])
+        self.assertEqual(rc, 0)
+        text = svg_path.read_text()
+        self.assertIn('shape-rendering="crispEdges"', text)
+        root = ET.fromstring(text)
+        rects = [el for el in root if el.tag.endswith("rect")]
+        self.assertTrue(rects)
+        t_rects = [el for el in rects if el.attrib.get("fill") == "#8A5A00"]
+        # Uppercase T has wider top crossbar rects (width 96) above narrower centered stem rects (width 32)
+        top_bars = [el for el in t_rects if int(el.attrib["width"]) == 96]
+        stems = [el for el in t_rects if int(el.attrib["width"]) == 32]
+        self.assertEqual(len(top_bars), 2)
+        self.assertEqual(len(stems), 4)
+        self.assertTrue(all(int(b.attrib["y"]) < int(s.attrib["y"]) for b in top_bars for s in stems))
+        self.assertTrue(all(int(s.attrib["x"]) == 96 for s in stems))
+
+    def test_coin_after_finish_stderr_and_tty(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self): return True
+        # Non-tty stdout: JSON stdout only, no coin on stderr
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                     "finish", "--task-id", "t1", "--success", "1", "--turns", "3", "--tokens", "500"])
+        self.assertEqual(json.loads(out.getvalue())["task_id"], "t1")
+        self.assertEqual(err.getvalue(), "")
+        # TTY stdout + NO_COLOR: JSON stdout parseable, coin on stderr without ANSI
+        out_tty, err_tty = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+             contextlib.redirect_stdout(out_tty), contextlib.redirect_stderr(err_tty):
+            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                     "finish", "--task-id", "t2", "--success", "1", "--turns", "3", "--tokens", "500"])
+        self.assertEqual(json.loads(out_tty.getvalue())["task_id"], "t2")
+        self.assertIn("LOWGRAV SAVED", err_tty.getvalue())
+        self.assertNotIn("\033[", err_tty.getvalue())
+        # TTY stdout + --no-coin: suppressed
+        out_off, err_off = TtyStringIO(), TtyStringIO()
+        with contextlib.redirect_stdout(out_off), contextlib.redirect_stderr(err_off):
+            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                     "finish", "--task-id", "t3", "--success", "1", "--turns", "3", "--tokens", "500", "--no-coin"])
+        self.assertEqual(json.loads(out_off.getvalue())["task_id"], "t3")
+        self.assertEqual(err_off.getvalue(), "")
 
 if __name__ == "__main__": unittest.main()

@@ -23,6 +23,7 @@ DEFAULTS = {  # paper Appendix C/F defaults, pre-registered, do not tune per rep
     "sac_max_iterations": 40, "state_token_cap": 800,
     "guard_repeat_signature": 3, "guard_dense_errors": 7, "judge_cooldown_turns": 5,
     "prune_unused_streak": 5, "aux_model": "gemini-helium-low", "aux_effort": "low", "aux_llm": False,
+    "coin": True,
     "cost_weights": {"input_tokens": 1.0, "cache_read_tokens": 0.1,
                      "output_tokens": 4.0, "thinking_tokens": 4.0},
 }
@@ -518,7 +519,7 @@ def finish_task(store, task_id, success, turns, usage, tools_used, catalog, dige
     if success: store.state["turns_successful"].append(turns)
     aux_cost = sum(r.get("cost", 0) for r in store.telemetry()
                    if r.get("event") == "aux_call" and r.get("task_id") == task_id)
-    rec = {"task_id": task_id, "index": idx, "arm": arm, "success": bool(success), "turns": turns,
+    rec = {"task_id": task_id, "index": idx, "ts": now(), "arm": arm, "success": bool(success), "turns": turns,
            "usage": usage, "cost": weighted_cost(usage, store.cfg), "aux_cost": aux_cost,
            "total_cost": round(weighted_cost(usage, store.cfg) + aux_cost, 1),
            "tools_used": tools_used, "redirects": redirects, "aborts": aborts,
@@ -670,23 +671,230 @@ def uninstall(store, purge_state=False):
     return {"removed": removed, "kept": [".agents/mcp_config.json (review manually)",
             ".sssm/state.md (your semantic state)", str(store.dir) + " (learned state, unless --purge-state)"]}
 
+# ---------- Lowgrav token coin ----------
+COIN_OFF_VALUES = {"0", "off", "false", "no"}
+# 14x14 chunky round pixel gold coin, smaller uppercase T centered, gold breathing room.
+COIN_GRID = (
+    "....GGGGGG....",
+    "..GGGGGGGGGG..",
+    ".GGGGGGGGGGGG.",
+    ".GGGGGGGGGGGG.",
+    "GGGGTTTTTTGGGG",
+    "GGGGTTTTTTGGGG",
+    "GGGGGGTTGGGGGG",
+    "GGGGGGTTGGGGGG",
+    "GGGGGGTTGGGGGG",
+    "GGGGGGTTGGGGGG",
+    ".GGGGGGGGGGGG.",
+    ".GGGGGGGGGGGG.",
+    "..GGGGGGGGGG..",
+    "....GGGGGG....",
+)
+
+def coin_enabled(store, no_coin=False):
+    """Return True if Lowgrav token coin display is enabled.
+    Disabled by CLI --no-coin, env TE_COIN=0/off/false/no, or config coin=false."""
+    if no_coin: return False
+    env = os.environ.get("TE_COIN")
+    if env is not None and env.strip().lower() in COIN_OFF_VALUES: return False
+    cfg_val = store.cfg.get("coin", True)
+    if isinstance(cfg_val, str): return cfg_val.strip().lower() not in COIN_OFF_VALUES
+    return bool(cfg_val)
+
+def _task_tokens(task):
+    usage = task.get("usage") or {}
+    if isinstance(usage, dict):
+        if usage.get("total_tokens"): return int(round(usage["total_tokens"]))
+        total = sum(v for k, v in usage.items()
+                    if k in ("input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens")
+                    and isinstance(v, (int, float)))
+        if total: return int(round(total))
+    if task.get("actual_tokens") is not None: return int(round(task["actual_tokens"]))
+    if task.get("tokens") is not None: return int(round(task["tokens"]))
+    return int(round(task.get("total_cost", 0) or 0))
+
+def _task_date(task, tele_ts):
+    raw = task.get("ts") or task.get("date") or tele_ts.get(task.get("task_id"), "")
+    s = str(raw)[:10]
+    return s if len(s) == 10 and s[4] == "-" and s[7] == "-" else ""
+
+def coin_savings(store):
+    """Honest, deterministic token savings estimate from recorded store.state tasks/telemetry.
+
+    Rules:
+    - Session scope: today's tasks if any task has a recorded date, else the last recorded task.
+    - Total scope: all recorded tasks.
+    - Method 1 (per-task baseline): if tasks record baseline_tokens/baseline_cost, sum max(0, baseline - actual).
+    - Method 2 (A/B arms): if both 'default' and 'te' arms exist, compare default-arm mean tokens vs each 'te' task:
+      sum max(0, mean_baseline - actual).
+    - Method 3 (conservative mechanism estimate): when no baseline is present, sum conservative floors from
+      recorded guard redirects/aborts (500 tok/event), masked MCP tools (120 tok/tool/turn), and EoCC/SAC
+      multi-epoch resets (1000 tok/reset). Otherwise 0 with an explicit basis note.
+    Never reports exact dollars; always labeled as an estimate.
+    """
+    tasks = list(store.state.get("tasks", []))
+    if not tasks:
+        return {"session_est": 0, "total_est": 0, "basis": "no tasks recorded yet (0)"}
+    telemetry = store.telemetry()
+    tele_ts = {}
+    epoch_counts = Counter()
+    for row in telemetry:
+        tid = row.get("task_id")
+        if row.get("event") == "task_end" and tid and row.get("ts"):
+            tele_ts[tid] = row["ts"]
+        elif row.get("event") == "epoch" and tid:
+            epoch_counts[tid] += 1
+    today = time.strftime("%Y-%m-%d")
+    dates = [_task_date(t, tele_ts) for t in tasks]
+    has_dates = any(dates)
+    if has_dates:
+        session_indices = {i for i, d in enumerate(dates) if d == today}
+    else:
+        session_indices = {len(tasks) - 1}
+
+    # Method 1: explicit per-task baseline vs actual
+    if any(t.get("baseline_tokens") is not None or t.get("baseline_cost") is not None for t in tasks):
+        def _per_task_saved(t):
+            base = t.get("baseline_tokens")
+            if base is None: base = t.get("baseline_cost")
+            if base is None: return 0
+            return max(0, int(round(float(base) - _task_tokens(t))))
+        total_est = sum(_per_task_saved(t) for t in tasks)
+        session_est = sum(_per_task_saved(tasks[i]) for i in session_indices)
+        return {"session_est": session_est, "total_est": total_est,
+                "basis": "baseline_vs_actual (recorded task baseline minus actual)"}
+
+    # Method 2: A/B arms (default baseline vs te actual)
+    default_tasks = [t for t in tasks if t.get("arm") == "default"]
+    te_indices = [i for i, t in enumerate(tasks) if t.get("arm", "te") == "te"]
+    if default_tasks and te_indices:
+        mean_base = sum(_task_tokens(t) for t in default_tasks) / len(default_tasks)
+        def _arm_saved(t): return max(0, int(round(mean_base - _task_tokens(t))))
+        total_est = sum(_arm_saved(tasks[i]) for i in te_indices)
+        session_est = sum(_arm_saved(tasks[i]) for i in te_indices if i in session_indices)
+        return {"session_est": session_est, "total_est": total_est,
+                "basis": "baseline_vs_actual (default arm mean minus te actual)"}
+
+    # Method 3: conservative mechanism estimate from recorded state/telemetry
+    masked_units = sum(1 for u in store.state.get("prunable_units", []) if u.get("masked"))
+    def _mech_saved(t):
+        if t.get("arm", "te") != "te": return 0
+        saved = 0
+        loops = int(t.get("redirects", 0) or 0) + int(t.get("aborts", 0) or 0)
+        if loops > 0: saved += loops * 500
+        turns = int(t.get("turns", 0) or 0)
+        pruned = int(t.get("pruned_tools", masked_units) or 0)
+        if pruned > 0 and turns > 0: saved += pruned * turns * 120
+        epochs = epoch_counts.get(t.get("task_id"), 0)
+        if epochs > 1: saved += (epochs - 1) * 1000
+        return max(0, int(saved))
+    total_est = sum(_mech_saved(t) for t in tasks)
+    session_est = sum(_mech_saved(tasks[i]) for i in session_indices)
+    if total_est > 0:
+        basis = "conservative mechanism estimate (guard/prune/compaction; no baseline recorded)"
+    else:
+        basis = "no baseline or recorded savings mechanisms yet (0)"
+    return {"session_est": session_est, "total_est": total_est, "basis": basis}
+
+def render_coin(session_est, total_est, color=True):
+    """Render chunky round pixel gold coin with centered uppercase T and savings summary."""
+    gold = "\033[38;5;220m"
+    bold_gold = "\033[1;38;5;220m"
+    engraved = "\033[38;5;94m"
+    reset = "\033[0m"
+    rows = []
+    for y in range(0, len(COIN_GRID), 2):
+        top_row, bot_row = COIN_GRID[y], COIN_GRID[y + 1]
+        chars = []
+        for top, bot in zip(top_row, bot_row):
+            if color:
+                if top == "G" and bot == "G": chars.append(f"{gold}\u2588{reset}")
+                elif top == "T" and bot == "T": chars.append(f"{engraved}\u2588{reset}")
+                elif top == "." and bot == "G": chars.append(f"{gold}\u2584{reset}")
+                elif top == "G" and bot == ".": chars.append(f"{gold}\u2580{reset}")
+                elif top == "G" and bot == "T": chars.append(f"{gold}\u2580{reset}")
+                elif top == "T" and bot == "G": chars.append(f"{gold}\u2584{reset}")
+                else: chars.append(" ")
+            else:
+                t_on, b_on = (top == "G"), (bot == "G")
+                if t_on and b_on: chars.append("\u2588")
+                elif t_on and not b_on: chars.append("\u2580")
+                elif not t_on and b_on: chars.append("\u2584")
+                else: chars.append(" ")
+        rows.append("".join(chars))
+    s_txt = f"{int(session_est):,}"
+    t_txt = f"{int(total_est):,}"
+    header = f"{bold_gold}LOWGRAV SAVED{reset}" if color else "LOWGRAV SAVED"
+    labels = {
+        2: header,
+        3: f"est. {s_txt} tokens this session",
+        4: f"est. {t_txt} tokens total",
+    }
+    out = []
+    for idx, r in enumerate(rows):
+        out.append(f"{r}   {labels[idx]}" if idx in labels else r)
+    return "\n".join(out)
+
+def render_coin_svg(pixel_size=16):
+    """Render standalone crispEdges pixel SVG of the Lowgrav gold coin with centered uppercase T."""
+    h = len(COIN_GRID)
+    w = len(COIN_GRID[0])
+    pw, ph = w * pixel_size, h * pixel_size
+    colors = {"G": "#F4C430", "T": "#8A5A00"}
+    rects = []
+    for y, row in enumerate(COIN_GRID):
+        x = 0
+        while x < w:
+            ch = row[x]
+            if ch not in colors:
+                x += 1
+                continue
+            x2 = x + 1
+            while x2 < w and row[x2] == ch:
+                x2 += 1
+            rects.append(
+                f'  <rect x="{x * pixel_size}" y="{y * pixel_size}" '
+                f'width="{(x2 - x) * pixel_size}" height="{pixel_size}" fill="{colors[ch]}"/>'
+            )
+            x = x2
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" '
+        f'width="{pw}" height="{ph}" shape-rendering="crispEdges" role="img" aria-label="Lowgrav token coin">',
+        *rects,
+        "</svg>",
+    ]
+    return "\n".join(lines) + "\n"
+
+def _use_color(stream):
+    return bool(getattr(stream, "isatty", lambda: False)()) and not os.environ.get("NO_COLOR")
+
+def maybe_show_coin(store, no_coin=False):
+    """Print Lowgrav token coin to stderr after run/finish when enabled and stdout is a tty."""
+    if not coin_enabled(store, no_coin=no_coin): return
+    if not getattr(sys.stdout, "isatty", lambda: False)(): return
+    s = coin_savings(store)
+    print(render_coin(s["session_est"], s["total_est"], color=_use_color(sys.stderr)), file=sys.stderr)
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="te", description=__doc__)
     p.add_argument("--repo", default="."); p.add_argument("--state-dir")
+    p.add_argument("--no-coin", action="store_true", help="Disable Lowgrav token coin display")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("install"); u=sub.add_parser("uninstall"); u.add_argument("--purge-state", action="store_true"); sub.add_parser("brief"); sub.add_parser("census")
     sub.add_parser("prune"); sub.add_parser("eval"); sub.add_parser("report")
     s = sub.add_parser("smoke"); s.add_argument("--live", action="store_true")
     s = sub.add_parser("hook")
+    s = sub.add_parser("coin"); s.add_argument("--no-coin", dest="sub_no_coin", action="store_true"); s.add_argument("--svg", metavar="PATH")
     s = sub.add_parser("run"); s.add_argument("task"); s.add_argument("--task-id", default=None)
     s.add_argument("--model"); s.add_argument("--effort"); s.add_argument("--mode", default="accept-edits")
     s.add_argument("--regime", choices=["sac", "eocc"], default="eocc"); s.add_argument("--check-cmd")
     s.add_argument("--arm", default="te"); s.add_argument("--judge-llm", action="store_true")
-    s.add_argument("--max-iterations", type=int)
+    s.add_argument("--max-iterations", type=int); s.add_argument("--no-coin", dest="sub_no_coin", action="store_true")
     s = sub.add_parser("finish"); s.add_argument("--task-id", required=True)
     s.add_argument("--success", type=int, required=True); s.add_argument("--turns", type=int, default=0)
     s.add_argument("--tokens", type=int, default=0); s.add_argument("--digest-file")
     s.add_argument("--tools-used", nargs="*", default=[]); s.add_argument("--edited-files", nargs="*", default=[])
+    s.add_argument("--no-coin", dest="sub_no_coin", action="store_true")
     s = sub.add_parser("propose"); s.add_argument("--llm", action="store_true")
     s = sub.add_parser("review"); s.add_argument("action", choices=["list", "approve", "reject"])
     s.add_argument("skill_id", nargs="?")
@@ -714,15 +922,30 @@ def main(argv=None):
         if os.environ.get("TE_AUX") == "1": print("{}"); return 0
         try: print(json.dumps(hook_main(store, payload)))
         except Exception: print("{}")  # hooks fail open
+    elif a.cmd == "coin":
+        no_coin = bool(getattr(a, "no_coin", False) or getattr(a, "sub_no_coin", False))
+        if a.svg:
+            out_path = Path(a.svg)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(render_coin_svg())
+        if not coin_enabled(store, no_coin=no_coin):
+            print("Lowgrav token coin disabled (enable with coin=true / unset TE_COIN).")
+        else:
+            s = coin_savings(store)
+            print(render_coin(s["session_est"], s["total_est"], color=_use_color(sys.stdout)))
     elif a.cmd == "run":
+        no_coin = bool(getattr(a, "no_coin", False) or getattr(a, "sub_no_coin", False))
         tid = a.task_id or f"t-{store.state['tasks_completed'] + 1:04d}"
         print(json.dumps(run_task(store, a.task, tid, a.model, a.effort, a.mode, a.regime,
                                   a.check_cmd, a.max_iterations, a.judge_llm, a.arm), indent=1))
+        maybe_show_coin(store, no_coin=no_coin)
     elif a.cmd == "finish":
+        no_coin = bool(getattr(a, "no_coin", False) or getattr(a, "sub_no_coin", False))
         digest = Path(a.digest_file).read_text(errors="ignore") if a.digest_file else ""
         print(json.dumps(finish_task(store, a.task_id, bool(a.success), a.turns,
                                      {"total_tokens": a.tokens}, {t: 1 for t in a.tools_used}, [],
                                      digest, a.edited_files), indent=1))
+        maybe_show_coin(store, no_coin=no_coin)
     elif a.cmd == "propose": print(json.dumps({"proposed_pending_review": propose(store, "manual", a.llm)}, indent=1))
     elif a.cmd == "review":
         if a.action == "list":

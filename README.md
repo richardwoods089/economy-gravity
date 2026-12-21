@@ -58,6 +58,23 @@ Under the hood:
 
 The TokenEconomizer paper reports 18.4 to 30.9 percent token cost reduction on Claude Code, Codex, and GitHub Copilot CLI. On Antigravity CLI, lazy MCP loading and unprunable built-in tools shrink the pruning lever, so expect less and measure with the built-in `eval` command on your own tasks before quoting a number.
 
+## Token coin
+
+By default, `te coin` (and `te run` / `te finish` on interactive terminals, printed to `stderr` so JSON `stdout` stays parseable) displays the Lowgrav token coin with an honest estimate of tokens saved this session and total. Estimates are derived solely from recorded local tasks and telemetry (baseline vs actual when present, otherwise a conservative mechanism estimate or `0`), are always labeled `est.`, and never claim exact dollars.
+
+```sh
+python3 te.py coin                              # display coin
+python3 te.py coin --svg assets/lowgrav-coin.svg  # export crispEdges SVG
+```
+
+Turn it off any of three ways (also respects `NO_COLOR` and non-tty):
+
+```sh
+python3 te.py config --set coin=false   # persistent repo setting
+TE_COIN=0 python3 te.py coin            # env: 0, off, false, or no
+python3 te.py coin --no-coin            # per-command flag (also on run/finish)
+```
+
 ## Verify
 
 ```sh

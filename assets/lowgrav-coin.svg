@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 224 224" width="224" height="224" shape-rendering="crispEdges" role="img" aria-label="Lowgrav token coin">
+  <rect x="64" y="0" width="96" height="16" fill="#F4C430"/>
+  <rect x="32" y="16" width="160" height="16" fill="#F4C430"/>
+  <rect x="16" y="32" width="192" height="16" fill="#F4C430"/>
+  <rect x="16" y="48" width="192" height="16" fill="#F4C430"/>
+  <rect x="0" y="64" width="64" height="16" fill="#F4C430"/>
+  <rect x="64" y="64" width="96" height="16" fill="#8A5A00"/>
+  <rect x="160" y="64" width="64" height="16" fill="#F4C430"/>
+  <rect x="0" y="80" width="64" height="16" fill="#F4C430"/>
+  <rect x="64" y="80" width="96" height="16" fill="#8A5A00"/>
+  <rect x="160" y="80" width="64" height="16" fill="#F4C430"/>
+  <rect x="0" y="96" width="96" height="16" fill="#F4C430"/>
+  <rect x="96" y="96" width="32" height="16" fill="#8A5A00"/>
+  <rect x="128" y="96" width="96" height="16" fill="#F4C430"/>
+  <rect x="0" y="112" width="96" height="16" fill="#F4C430"/>
+  <rect x="96" y="112" width="32" height="16" fill="#8A5A00"/>
+  <rect x="128" y="112" width="96" height="16" fill="#F4C430"/>
+  <rect x="0" y="128" width="96" height="16" fill="#F4C430"/>
+  <rect x="96" y="128" width="32" height="16" fill="#8A5A00"/>
+  <rect x="128" y="128" width="96" height="16" fill="#F4C430"/>
+  <rect x="0" y="144" width="96" height="16" fill="#F4C430"/>
+  <rect x="96" y="144" width="32" height="16" fill="#8A5A00"/>
+  <rect x="128" y="144" width="96" height="16" fill="#F4C430"/>
+  <rect x="16" y="160" width="192" height="16" fill="#F4C430"/>
+  <rect x="16" y="176" width="192" height="16" fill="#F4C430"/>
+  <rect x="32" y="192" width="160" height="16" fill="#F4C430"/>
+  <rect x="64" y="208" width="96" height="16" fill="#F4C430"/>
+</svg>
