@@ -1,4 +1,4 @@
-import contextlib, io, json, os, sys, tempfile, time, unittest
+import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -227,5 +227,295 @@ class T(unittest.TestCase):
                      "finish", "--task-id", "t3", "--success", "1", "--turns", "3", "--tokens", "500", "--no-coin"])
         self.assertEqual(json.loads(out_off.getvalue())["task_id"], "t3")
         self.assertEqual(err_off.getvalue(), "")
+
+    def test_feature_defaults_and_env_overrides(self):
+        expected_keys = (
+            "compaction", "epoch_resets", "micro_skills", "tool_pruning",
+            "failure_loop_guard", "guard_redirects", "telemetry", "coin", "aux_llm",
+        )
+        self.assertEqual(te.FEATURE_KEYS, expected_keys)
+        for k in expected_keys:
+            self.assertIn(k, te.DEFAULTS)
+            self.assertEqual(te.DEFAULTS[k], k != "aux_llm")
+        # Env disable overrides config true
+        for val in ("0", "off", "false", "no", "FALSE"):
+            with mock.patch.dict(os.environ, {"TE_COMPACTION": val}):
+                self.assertFalse(te.feature_enabled(self.store, "compaction"))
+        # Env enable overrides config false
+        self.store.cfg["compaction"] = False
+        self.store.cfg["coin"] = False
+        for val in ("1", "on", "true", "yes", "YES"):
+            with mock.patch.dict(os.environ, {"TE_COMPACTION": val, "TE_COIN": val}):
+                self.assertTrue(te.feature_enabled(self.store, "compaction"))
+                self.assertTrue(te.coin_enabled(self.store))
+
+    def test_compaction_off_preserves_state_and_manual_cap_stays(self):
+        p = te.ensure_state(self.repo, "goal")
+        big = "# Semantic state\nGoal: g\nDone: " + "x" * 8000 + "\nNext action: n\n"
+        p.write_text(big)
+        self.store.cfg["compaction"] = False
+        text, changed = te.compact_state(self.repo, 800, cfg=self.store.cfg)
+        self.assertFalse(changed)
+        self.assertEqual(text, big)
+        self.assertEqual(p.read_text(), big)
+        # Manual byte cap still enforced when compaction is off
+        for i in range(25):
+            self.store.state["skills"].append({
+                "id": f"ms-{i}", "text": f"Rule {i}: " + "z" * 180,
+                "status": "candidate", "evidence": [[j, "confirm"] for j in range(4)],
+                "confirm_file_sets": [[f"a{i}_{j}.py"] for j in range(4)],
+                "exercised": 4, "needed": 4, "confirms": 4, "contradicts": 0,
+            })
+        _, _, audit = te.render_manual(self.store)
+        self.assertLessEqual(audit["manual_bytes"], self.store.cfg["manual_byte_cap"])
+
+    def test_epoch_resets_off_single_invocation(self):
+        calls = []
+        def fake_run_agy(*args, **kwargs):
+            calls.append(args[0])
+            return ({"usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                     "turns": 1, "tools_used": {}, "errors": [], "catalog_tools": [],
+                     "conversation_id": "c", "response": "NEXT: keep going", "events": 1,
+                     "permission_denied": False}, 0, 0.1)
+        self.store.cfg["epoch_resets"] = False
+        with mock.patch.object(te, "run_agy", side_effect=fake_run_agy):
+            te.run_task(self.store, "do work", "t-epoch-off", regime="sac", max_iterations=4)
+        self.assertEqual(len(calls), 1)
+        # With epoch_resets on, runs multiple epochs up to max_iterations
+        calls.clear()
+        self.store.cfg["epoch_resets"] = True
+        with mock.patch.object(te, "run_agy", side_effect=fake_run_agy):
+            te.run_task(self.store, "do work", "t-epoch-on", regime="sac", max_iterations=3)
+        self.assertEqual(len(calls), 3)
+
+    def test_micro_skills_off_disables_learn_propose_manual(self):
+        self.seed_active()
+        (self.store.dir / "digests" / "t1.txt").write_text("CMD: make test\nCMD: make test\n")
+        self.store.cfg["micro_skills"] = False
+        # learn is no-op (would otherwise retire on contradiction)
+        te.learn(self.store, "t1", "make test error failed", ["e.py"])
+        self.assertEqual(self.store.state["skills"][0]["status"], "candidate")
+        self.assertEqual(self.store.state["skills"][0]["exercised"], 4)
+        # propose returns []
+        self.assertEqual(te.propose(self.store, "manual", use_llm=False), [])
+        # render_manual includes no learned skills, keeps base rules
+        text, used, _ = te.render_manual(self.store)
+        self.assertEqual(used, [])
+        self.assertNotIn("Run make test, never pytest.", text)
+        self.assertIn("Read .sssm/state.md before acting", text)
+
+    def test_tool_pruning_off_unmasks_on_install(self):
+        te.census(self.store)
+        for u in self.store.state["prunable_units"]:
+            u["unused_streak"] = 9
+        plan, _ = te.prune_plan(self.store)
+        self.assertTrue(plan)
+        te.render_pruned_mcp(self.store, plan)
+        cfg_masked = json.loads((self.repo / ".agents/mcp_config.json").read_text())
+        self.assertTrue(cfg_masked["mcpServers"]["fs"].get("disabled"))
+        # Turn tool_pruning off
+        self.store.cfg["tool_pruning"] = False
+        self.assertEqual(te.prune_plan(self.store), ([], False))
+        info = te.install(self.store)
+        self.assertEqual(info["prune_plan"], [])
+        cfg_unmasked = json.loads((self.repo / ".agents/mcp_config.json").read_text())
+        self.assertNotIn("disabled", cfg_unmasked["mcpServers"]["fs"])
+        self.assertNotIn("disabledTools", cfg_unmasked["mcpServers"]["browser"])
+        self.assertTrue(all(not u["masked"] for u in self.store.state["prunable_units"]))
+
+    def test_failure_loop_guard_off(self):
+        self.store.cfg["failure_loop_guard"] = False
+        g = te.Guard(self.store.cfg, budget=10)
+        g.turns = 30
+        for _ in range(5):
+            g.observe(error="BoomError 123")
+        self.assertEqual(g.decide()["decision"], "continue")
+        # Hook produces no deny/terminate/injectSteps, heartbeat still logged
+        for i in range(6):
+            te.hook_main(self.store, {"hookEventName": "PostToolUse", "conversationId": "g-off",
+                                      "toolName": "run_command", "error": f"fail {i}"})
+        pre_inv = te.hook_main(self.store, {"hookEventName": "PreInvocation", "conversationId": "g-off"})
+        pre_tool = te.hook_main(self.store, {"hookEventName": "PreToolUse", "conversationId": "g-off", "toolName": "run_command"})
+        self.assertEqual(pre_inv, {})
+        self.assertEqual(pre_tool, {})
+        self.assertTrue(any(r["event"] == "heartbeat" for r in self.store.telemetry()))
+
+    def test_guard_redirects_off_aborts_and_terminates(self):
+        self.store.cfg["guard_redirects"] = False
+        g = te.Guard(self.store.cfg, budget=30)
+        for _ in range(3):
+            g.observe(error="ModuleNotFoundError: x 1")
+        dec = g.decide()
+        self.assertEqual(dec["decision"], "abort")
+        # Hook PreInvocation terminates instead of injectSteps
+        for i in range(3):
+            te.hook_main(self.store, {"hookEventName": "PostToolUse", "conversationId": "no-redir",
+                                      "toolName": "run_command", "error": f"err {i}"})
+        pre_inv = te.hook_main(self.store, {"hookEventName": "PreInvocation", "conversationId": "no-redir"})
+        self.assertEqual(pre_inv.get("terminationBehavior"), "terminate")
+        self.assertNotIn("injectSteps", pre_inv)
+        # PreToolUse denies plainly at guard_repeat_signature + 2 even without prior redirect
+        for i in range(2):
+            te.hook_main(self.store, {"hookEventName": "PostToolUse", "conversationId": "no-redir",
+                                      "toolName": "run_command", "error": f"err {i}"})
+        pre_tool = te.hook_main(self.store, {"hookEventName": "PreToolUse", "conversationId": "no-redir", "toolName": "run_command"})
+        self.assertEqual(pre_tool.get("decision"), "deny")
+
+    def test_telemetry_off_writes_nothing(self):
+        self.store.cfg["telemetry"] = False
+        row = self.store.log("custom_event", foo="bar")
+        self.assertEqual(row["event"], "custom_event")
+        self.assertFalse(self.store.tele_path.exists())
+        te.hook_main(self.store, {"hookEventName": "PostToolUse", "conversationId": "tel-off", "toolName": "read_file"})
+        self.assertEqual(self.store.telemetry(), [])
+
+    def test_aux_llm_off_disables_automatic_aux_call(self):
+        self.store.cfg["aux_llm"] = False
+        with mock.patch.object(te, "aux_call") as m_aux:
+            for i in range(5):
+                te.finish_task(self.store, f"t-aux-{i}", True, 5, {"total_tokens": 500},
+                               {"run_command": 1}, [], "CMD: make test\nmake test passed", [f"f{i}.py"])
+        m_aux.assert_not_called()
+
+    def test_settings_html_and_static_export_no_secrets_or_external(self):
+        self.store.cfg["secret_token"] = "sk-SUPERSECRETVALUE123456789"
+        self.store.save_cfg_atomic()
+        html_live = te.render_settings_html(self.store, static=False)
+        for f in te.FEATURES:
+            self.assertIn(f["key"], html_live)
+            self.assertIn(f["label"], html_live)
+        self.assertIn('shape-rendering="crispEdges"', html_live)
+        self.assertNotIn("sk-SUPERSECRETVALUE123456789", html_live)
+        self.assertNotIn("secret_token", html_live)
+        # No external http/https resources (allow standard SVG xmlns only)
+        stripped = html_live.replace('xmlns="http://www.w3.org/2000/svg"', "")
+        self.assertNotRegex(stripped, r"https?://")
+        # Static export via CLI
+        out_html = Path(self.tmp.name) / "settings.html"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                          "settings", "--out", str(out_html)])
+        self.assertEqual(rc, 0)
+        static_txt = out_html.read_text(encoding="utf-8")
+        self.assertIn("cannot write", static_txt.lower())
+        self.assertIn("te config set compaction=false", static_txt)
+        self.assertIn(" disabled", static_txt)
+        self.assertNotIn("sk-SUPERSECRETVALUE123456789", static_txt)
+        self.assertNotIn("secret_token", static_txt)
+        self.assertNotRegex(static_txt.replace('xmlns="http://www.w3.org/2000/svg"', ""), r"https?://")
+
+    def test_apply_and_reset_settings(self):
+        self.store.cfg["custom_keep"] = "preserve-me"
+        self.store.save_cfg_atomic()
+        te.apply_settings(self.store, {"compaction": False, "aux_llm": "yes"})
+        reloaded = te.Store(self.repo, str(self.store.dir))
+        self.assertFalse(reloaded.cfg["compaction"])
+        self.assertTrue(reloaded.cfg["aux_llm"])
+        self.assertEqual(reloaded.cfg["custom_keep"], "preserve-me")
+        # Unknown key rejected
+        with self.assertRaises(ValueError):
+            te.apply_settings(reloaded, {"not_a_real_feature": True})
+        # Reset restores defaults and preserves custom_keep
+        te.reset_settings(reloaded)
+        reloaded2 = te.Store(self.repo, str(self.store.dir))
+        self.assertTrue(reloaded2.cfg["compaction"])
+        self.assertFalse(reloaded2.cfg["aux_llm"])
+        self.assertEqual(reloaded2.cfg["custom_keep"], "preserve-me")
+
+    def test_settings_http_server_roundtrip(self):
+        self.store.cfg["custom_keep"] = 42
+        self.store.save_cfg_atomic()
+        srv = te.make_settings_server(self.store, port=0)
+        host, port = srv.server_address
+        self.assertEqual(host, "127.0.0.1")
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://{host}:{port}"
+            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8")
+                self.assertIn("Lowgrav Settings", body)
+            # POST /save with only telemetry and aux_llm checked -> others become False; unknown ignored
+            data = urllib.parse.urlencode({"telemetry": "true", "aux_llm": "on", "evil_key": "1"}).encode()
+            req = urllib.request.Request(base + "/save", data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("Settings saved.", resp.read().decode("utf-8"))
+            reloaded = te.Store(self.repo, str(self.store.dir))
+            self.assertTrue(reloaded.cfg["telemetry"])
+            self.assertTrue(reloaded.cfg["aux_llm"])
+            self.assertFalse(reloaded.cfg["compaction"])
+            self.assertFalse(reloaded.cfg["coin"])
+            self.assertEqual(reloaded.cfg["custom_keep"], 42)
+            self.assertNotIn("evil_key", reloaded.cfg)
+            # POST /reset restores defaults
+            req_reset = urllib.request.Request(base + "/reset", data=b"", method="POST")
+            with urllib.request.urlopen(req_reset, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            reloaded2 = te.Store(self.repo, str(self.store.dir))
+            self.assertTrue(reloaded2.cfg["compaction"])
+            self.assertFalse(reloaded2.cfg["aux_llm"])
+            self.assertEqual(reloaded2.cfg["custom_keep"], 42)
+            # POST /shutdown stops server cleanly
+            req_done = urllib.request.Request(base + "/shutdown", data=b"", method="POST")
+            with urllib.request.urlopen(req_done, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_config_cli_parity(self):
+        base_args = ["--repo", str(self.repo), "--state-dir", str(self.store.dir), "config"]
+        # Bare config prints JSON
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args)
+        self.assertEqual(rc, 0)
+        self.assertIn("compaction", json.loads(out.getvalue()))
+        # config list
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args + ["list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("compaction=true (default: true)", out.getvalue())
+        self.assertIn("aux_llm=false (default: false)", out.getvalue())
+        # config set + get
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args + ["set", "compaction=off", "aux_llm=yes"])
+        self.assertEqual(rc, 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args + ["get", "compaction"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "false")
+        # config reset single key
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args + ["reset", "compaction"])
+        self.assertEqual(rc, 0)
+        reloaded = te.Store(self.repo, str(self.store.dir))
+        self.assertTrue(reloaded.cfg["compaction"])
+        self.assertTrue(reloaded.cfg["aux_llm"])
+        # config reset all
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(base_args + ["reset"])
+        self.assertEqual(rc, 0)
+        reloaded2 = te.Store(self.repo, str(self.store.dir))
+        self.assertFalse(reloaded2.cfg["aux_llm"])
+        # Unknown key returns exit 2
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = te.main(base_args + ["reset", "bogus_key"])
+        self.assertEqual(rc, 2)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = te.main(base_args + ["get", "bogus_key"])
+        self.assertEqual(rc, 2)
 
 if __name__ == "__main__": unittest.main()

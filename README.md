@@ -75,6 +75,54 @@ TE_COIN=0 python3 te.py coin            # env: 0, off, false, or no
 python3 te.py coin --no-coin            # per-command flag (also on run/finish)
 ```
 
+## Settings
+
+Open the local settings page (bound to `127.0.0.1` on an ephemeral port, no external resources, no secrets):
+
+```sh
+python3 te.py --repo /path/to/your-repo settings            # open in browser, click Done or Ctrl-C to stop
+python3 te.py --repo /path/to/your-repo settings --no-open  # print URL without opening a browser
+python3 te.py --repo /path/to/your-repo settings --out settings.html  # static read-only HTML export with CLI commands
+```
+
+### Feature toggles
+
+Paper hyperparameters (gamma, lambda, need rate, turn budget, kappa, re-audit cadence, and the 2,000-byte manual cap) are unchanged. Only the feature toggles below are exposed:
+
+| Key | Default | What it does | Token impact |
+| --- | --- | --- | --- |
+| `compaction` | `true` | Compacts `.sssm/state.md` to stay under `state_token_cap` (800 tokens). | Saves tokens - keeps semantic state brief across epochs (exact savings vary by task length). |
+| `epoch_resets` | `true` | Allows `te run` to run multiple fresh stateless sessions (EoCC/SAC). When off, `te run` runs a single invocation only. | Saves tokens on long tasks by avoiding full-history carry; may add brief re-orientation on short tasks. |
+| `micro_skills` | `true` | Learns from digests, proposes candidates (pending human review), and injects approved skills into the manual. | Saves tokens when approved skills prevent detours; adds small manual overhead (capped at 2,000 bytes). |
+| `tool_pruning` | `true` | Masks never-called MCP servers/tools in `.agents/mcp_config.json` with periodic re-audit. Turning off unmasks previously masked MCP tools on next `install`. | Saves tokens - removes unused MCP tool schemas from context (built-in tools are not pruned). |
+| `failure_loop_guard` | `true` | Detects repeated error signatures, over-budget error loops, and strict stalls in the runner and hooks. | Saves tokens - stops runaway error loops from burning turn budget. |
+| `guard_redirects` | `true` | Redirects once into a fresh context when the guard triggers before aborting. | Neutral to saves tokens - a single redirect can recover without restarting from scratch, while immediate abort avoids a retry. |
+| `telemetry` | `true` | Logs local task, hook heartbeat, tool call, and guard events to `telemetry.jsonl`. | Neutral - local disk logging only; no model tokens spent. |
+| `coin` | `true` | Displays the Lowgrav pixel token coin with estimated savings in `te coin` and interactive `te run`/`te finish` stderr. | Neutral - terminal display only; no model tokens spent. |
+| `aux_llm` | `false` | Automatically calls `aux_model` during `finish` to propose micro-skills. | Costs tokens - runs the auxiliary model in the background and charges its cost to the triggering task. |
+
+### CLI parity & environment overrides
+
+Every toggle can be managed from the command line or overridden per command with `TE_<FEATURE>`:
+
+```sh
+python3 te.py config list                       # list all feature toggles with current and default values
+python3 te.py config get compaction             # print effective value (true/false)
+python3 te.py config set compaction=false aux_llm=true
+python3 te.py config reset                      # reset all feature toggles to defaults
+python3 te.py config reset compaction           # reset specific feature toggle(s)
+python3 te.py config --set coin=false           # legacy flag (still supported)
+```
+
+Environment overrides take precedence over `config.json`: set `TE_<FEATURE>` (for example `TE_COMPACTION`, `TE_TELEMETRY`, `TE_COIN`, `TE_AUX_LLM`) to `0`/`off`/`false`/`no` to disable or `1`/`on`/`true`/`yes` to enable.
+
+### Notes
+
+- **Compaction off:** disables `.sssm/state.md` compaction only; the 2,000-byte always-on manual cap in `render_manual` stays active.
+- **Guard redirects off (with guard on):** stuck triggers abort immediately in `te run` and terminate in `PreInvocation` instead of redirecting; `PreToolUse` denies plainly once a failure signature reaches `guard_repeat_signature + 2`.
+- **Telemetry off:** `Store.log` becomes a no-op (no heartbeats or events written to `telemetry.jsonl`), which disables local measurement and A/B tracking.
+- **Auxiliary LLM (`aux_llm`):** costs tokens when enabled (charged to the triggering task). Controls automatic proposer calls in `finish`; explicit CLI flags (`propose --llm`, `run --judge-llm`) remain opt-in user actions.
+
 ## Verify
 
 ```sh

@@ -8,8 +8,9 @@ digests/, scratch/). Generated files inside repo: .agents/rules/token-economizer
 .agents/hooks.json (merged), .agents/mcp_config.json (pruned variant, optional),
 .agents/skills/te-*/SKILL.md (multi-step procedures only), .sssm/state.md.
 """
-import argparse, hashlib, json, math, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, hashlib, html, json, math, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, webbrowser
 from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 VERSION = "1.0.0"
@@ -23,10 +24,96 @@ DEFAULTS = {  # paper Appendix C/F defaults, pre-registered, do not tune per rep
     "sac_max_iterations": 40, "state_token_cap": 800,
     "guard_repeat_signature": 3, "guard_dense_errors": 7, "judge_cooldown_turns": 5,
     "prune_unused_streak": 5, "aux_model": "gemini-helium-low", "aux_effort": "low", "aux_llm": False,
+    "compaction": True, "epoch_resets": True, "micro_skills": True, "tool_pruning": True,
+    "failure_loop_guard": True, "guard_redirects": True, "telemetry": True,
     "coin": True,
     "cost_weights": {"input_tokens": 1.0, "cache_read_tokens": 0.1,
                      "output_tokens": 4.0, "thinking_tokens": 4.0},
 }
+BOOL_FALSE = {"0", "off", "false", "no"}
+BOOL_TRUE = {"1", "on", "true", "yes"}
+FEATURES = [
+    {
+        "key": "compaction",
+        "label": "Semantic State Compaction",
+        "description": "Compacts .sssm/state.md when it exceeds state_token_cap (800 tokens). State compaction only; the 2,000-byte always-on manual cap stays active.",
+        "token_impact": "Saves tokens - keeps semantic state brief across epochs (exact savings vary by task length).",
+    },
+    {
+        "key": "epoch_resets",
+        "label": "Multi-Epoch Resets",
+        "description": "Allows `te run` to run multiple fresh stateless sessions (EoCC/SAC). When off, `te run` runs a single invocation only.",
+        "token_impact": "Saves tokens on long tasks by avoiding full-history carry; may add brief re-orientation on short tasks.",
+    },
+    {
+        "key": "micro_skills",
+        "label": "Learned Micro-Skills",
+        "description": "Learns from digests, proposes candidate skills (pending human review), and injects approved skills into the manual. Base rules stay active when off.",
+        "token_impact": "Saves tokens when approved skills avoid detours; adds small manual overhead (capped at 2,000 bytes).",
+    },
+    {
+        "key": "tool_pruning",
+        "label": "MCP Tool Pruning",
+        "description": "Masks never-called MCP servers/tools in .agents/mcp_config.json with periodic re-audit. When off, install unmasks previously masked MCP tools.",
+        "token_impact": "Saves tokens - removes unused MCP tool schemas from context (built-in tools are never pruned).",
+    },
+    {
+        "key": "failure_loop_guard",
+        "label": "Failure-Loop Guard",
+        "description": "Detects repeated error signatures, over-budget error loops, and strict stalls in the runner and hooks.",
+        "token_impact": "Saves tokens - stops runaway error loops from burning turn budget.",
+    },
+    {
+        "key": "guard_redirects",
+        "label": "Guard Redirects",
+        "description": "When the failure-loop guard triggers, redirects once into a fresh context before aborting. When off (with guard on), stuck loops abort/terminate immediately and PreToolUse denies plainly at threshold+2.",
+        "token_impact": "Neutral to saves tokens - redirecting once can recover without restarting from scratch, while immediate abort avoids a retry.",
+    },
+    {
+        "key": "telemetry",
+        "label": "Local Telemetry",
+        "description": "Logs local task, hook heartbeat, tool call, and guard events to telemetry.jsonl. Turning off stops logging and disables local measurement/A/B tracking.",
+        "token_impact": "Neutral - local disk logging only; no model tokens spent.",
+    },
+    {
+        "key": "coin",
+        "label": "Lowgrav Token Coin",
+        "description": "Displays the Lowgrav pixel token coin with estimated savings in `te coin` and interactive `te run`/`te finish` stderr output.",
+        "token_impact": "Neutral - terminal display only; no model tokens spent.",
+    },
+    {
+        "key": "aux_llm",
+        "label": "Auxiliary Proposer LLM",
+        "description": "Automatically invokes the auxiliary model during `finish` to propose micro-skills. Explicit CLI `--llm` / `--judge-llm` flags remain opt-in user actions.",
+        "token_impact": "Costs tokens - runs aux_model in the background and charges its token cost to the triggering task.",
+    },
+]
+FEATURE_KEYS = tuple(f["key"] for f in FEATURES)
+FEATURES_BY_KEY = {f["key"]: f for f in FEATURES}
+
+def parse_bool(val):
+    if isinstance(val, bool): return val
+    if isinstance(val, int) and val in (0, 1): return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in BOOL_TRUE: return True
+        if s in BOOL_FALSE: return False
+    raise ValueError(f"invalid boolean value: {val!r}")
+
+def feature_enabled(cfg_or_store, key):
+    env = os.environ.get(f"TE_{key.upper()}")
+    if env is not None:
+        s = env.strip().lower()
+        if s in BOOL_FALSE: return False
+        if s in BOOL_TRUE: return True
+    cfg = cfg_or_store.cfg if hasattr(cfg_or_store, "cfg") else (cfg_or_store or {})
+    val = cfg.get(key, DEFAULTS.get(key, True))
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in BOOL_FALSE: return False
+        if s in BOOL_TRUE: return True
+        return bool(val)
+    return bool(val)
 SECRET_RE = re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization|bearer)\b\s*[:=]\s*\S+|\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b")
 def redact(s): return SECRET_RE.sub("<redacted>", str(s))
 def now(): return time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -51,11 +138,16 @@ class Store:
         self.state = {"version": 1, "repo": str(self.repo), "tasks_completed": 0,
                       "turns_successful": [], "skills": [], "prunable_units": [], "tasks": []}
         if self.state_path.exists(): self.state.update(json.loads(self.state_path.read_text()))
+    def save_cfg_atomic(self):
+        tmp = self.cfg_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.cfg, indent=1))
+        tmp.replace(self.cfg_path)
     def save(self):
-        self.cfg_path.write_text(json.dumps(self.cfg, indent=1))
+        self.save_cfg_atomic()
         tmp = self.state_path.with_suffix(".tmp"); tmp.write_text(json.dumps(self.state, indent=1)); tmp.replace(self.state_path)
     def log(self, event, **kw):
         row = {"ts": now(), "event": event, **kw}
+        if not feature_enabled(self, "telemetry"): return row
         with open(self.tele_path, "a") as f: f.write(json.dumps(row) + "\n")
         return row
     def telemetry(self):
@@ -94,7 +186,7 @@ def reaudit_due(store):
 def render_manual(store):
     """Manual renderer: one line per active skill, hard byte cap, rules-budget audit."""
     cfg, idx = store.cfg, store.state["tasks_completed"]
-    active = [s for s in store.state["skills"] if skill_active(s, idx, cfg)]
+    active = [s for s in store.state["skills"] if skill_active(s, idx, cfg)] if feature_enabled(store, "micro_skills") else []
     lines = ["---", "trigger: always_on",
              "description: TokenEconomizer learned manual; read .sssm/state.md first, selective reading only.",
              "---", "# Token economy (learned, do not edit by hand)",
@@ -133,6 +225,7 @@ def run_detectors(skill, digest_text):
             "need": safe_search(d.get("need"), digest_text) if d.get("need") else True}
 
 def learn(store, task_id, digest_text, edited_files):
+    if not feature_enabled(store, "micro_skills"): return
     idx = store.state["tasks_completed"]
     for s in store.state["skills"]:
         if s.get("status") in ("retired", "rejected", "pending_review"): continue
@@ -184,6 +277,7 @@ def census(store, catalog_tools=None):
     return found
 def prune_plan(store):
     """Never mask ever-called units; re-audit task masks nothing."""
+    if not feature_enabled(store, "tool_pruning"): return [], False
     if reaudit_due(store): return [], True
     plan = [u["unit"] for u in store.state["prunable_units"]
             if not u.get("ever_called") and u.get("unused_streak", 0) >= store.cfg["prune_unused_streak"]
@@ -250,6 +344,7 @@ class Guard:
         return self.turns >= self.cfg["kappa"] * self.budget and self.edits == 0 and self.errors > 0
     def decide(self, judge=None):
         self.turns += 1
+        if not feature_enabled(self.cfg, "failure_loop_guard"): return {"decision": "continue"}
         if self.strict_stall(): return {"decision": "abort", "trigger": "strict_stall_kappa_budget"}
         trig, sig = self.trigger()
         if not trig: return {"decision": "continue"}
@@ -259,7 +354,7 @@ class Guard:
             verdict = judge({"trigger": trig, "signature": sig, "turns": self.turns,
                              "budget": self.budget, "errors": self.errors, "edits": self.edits})
         if verdict != "stuck": return {"decision": "continue", "trigger": trig, "judge": verdict}
-        if not self.redirected:
+        if not self.redirected and feature_enabled(self.cfg, "guard_redirects"):
             self.redirected = True; self.sigs.clear(); self.errors = 0
             return {"decision": "redirect", "trigger": trig, "signature": sig}
         return {"decision": "abort", "trigger": trig, "signature": sig}
@@ -352,6 +447,7 @@ def judge_fn(store, task_id, use_llm=False):
 
 # ---------- proposer + human review ----------
 def propose(store, task_id, use_llm=False):
+    if not feature_enabled(store, "micro_skills"): return []
     digests = sorted((store.dir / "digests").glob("*.txt"))[-store.cfg["proposer_digest_tasks"]:]
     text = "\n".join(redact(p.read_text(errors="ignore"))[:4000] for p in digests)
     candidates = []
@@ -398,8 +494,9 @@ def ensure_state(repo, goal=""):
             if re.search(r"(?m)^Goal:", text) else STATE_TEMPLATE.format(goal=goal[:200])
         p.write_text(text)
     return p
-def compact_state(repo, cap_tokens=800):
+def compact_state(repo, cap_tokens=800, cfg=None):
     p = ensure_state(repo); text = p.read_text()
+    if not feature_enabled(cfg, "compaction"): return text, False
     if est_tokens(text) <= cap_tokens: return text, False
     keep, seen = [], set()
     for line in text.splitlines():
@@ -436,28 +533,37 @@ def hook_main(store, payload):
         store.log("tool_call", conversation_id=conv, tool=tool, args_hash=sha(args),
                   error=bool(err), failure_signature=error_signature(err) if err else None)
     elif event == "PreToolUse":
-        sig_counts = counters.get("sigs", {})
-        if counters.get("redirected") and any(n >= store.cfg["guard_repeat_signature"] + 2 for n in sig_counts.values()):
-            out = {"decision": "deny", "reason": "TokenEconomizer: repeated failing loop after redirect; change approach."}
+        if feature_enabled(store, "failure_loop_guard"):
+            sig_counts = counters.get("sigs", {})
+            if any(n >= store.cfg["guard_repeat_signature"] + 2 for n in sig_counts.values()):
+                if counters.get("redirected"):
+                    out = {"decision": "deny", "reason": "TokenEconomizer: repeated failing loop after redirect; change approach."}
+                elif not feature_enabled(store, "guard_redirects"):
+                    out = {"decision": "deny", "reason": "TokenEconomizer: repeated failing loop (redirects disabled); stopping."}
     elif event == "PreInvocation":
         counters["invocations"] += 1
-        budget = turn_budget(store)
-        repeated = [s for s, n in counters["sigs"].items() if n >= store.cfg["guard_repeat_signature"]]
-        strict = counters["invocations"] >= store.cfg["kappa"] * budget and counters["edits"] == 0 and counters["errors"] > 0
-        if strict:
-            out = {"terminationBehavior": "terminate",
-                   "errorMessage": "TokenEconomizer strict stall: kappa*budget, no edits, repeated errors."}
-            store.log("guard", conversation_id=conv, decision="abort", trigger="strict_stall")
-        elif repeated and not counters["redirected"]:
-            counters["redirected"] = True
-            out = {"injectSteps": [{"systemMessage": {"text":
-                   "TokenEconomizer redirect: same failure repeated. Stop that approach, "
-                   "re-read .sssm/state.md, try a different route or escalate."}}]}
-            store.log("guard", conversation_id=conv, decision="redirect", trigger="repeat_signature")
-        elif repeated and counters["redirected"] and counters["invocations"] >= budget:
-            out = {"terminationBehavior": "terminate",
-                   "errorMessage": "TokenEconomizer: failure loop recurred after redirect."}
-            store.log("guard", conversation_id=conv, decision="abort", trigger="recurred_after_redirect")
+        if feature_enabled(store, "failure_loop_guard"):
+            budget = turn_budget(store)
+            repeated = [s for s, n in counters["sigs"].items() if n >= store.cfg["guard_repeat_signature"]]
+            strict = counters["invocations"] >= store.cfg["kappa"] * budget and counters["edits"] == 0 and counters["errors"] > 0
+            if strict:
+                out = {"terminationBehavior": "terminate",
+                       "errorMessage": "TokenEconomizer strict stall: kappa*budget, no edits, repeated errors."}
+                store.log("guard", conversation_id=conv, decision="abort", trigger="strict_stall")
+            elif repeated and not feature_enabled(store, "guard_redirects"):
+                out = {"terminationBehavior": "terminate",
+                       "errorMessage": "TokenEconomizer: repeated failure loop (redirects disabled)."}
+                store.log("guard", conversation_id=conv, decision="abort", trigger="repeat_signature_no_redirect")
+            elif repeated and not counters["redirected"]:
+                counters["redirected"] = True
+                out = {"injectSteps": [{"systemMessage": {"text":
+                       "TokenEconomizer redirect: same failure repeated. Stop that approach, "
+                       "re-read .sssm/state.md, try a different route or escalate."}}]}
+                store.log("guard", conversation_id=conv, decision="redirect", trigger="repeat_signature")
+            elif repeated and counters["redirected"] and counters["invocations"] >= budget:
+                out = {"terminationBehavior": "terminate",
+                       "errorMessage": "TokenEconomizer: failure loop recurred after redirect."}
+                store.log("guard", conversation_id=conv, decision="abort", trigger="recurred_after_redirect")
     elif event == "Stop":
         store.log("task_stop", conversation_id=conv, counters={k: counters[k] for k in
                   ("invocations", "tools", "errors", "edits") if k in counters})
@@ -492,7 +598,9 @@ def install(store, with_mcp=True):
         d = agents / "skills" / name; d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n")
     census(store); plan, reaudit = prune_plan(store)
-    mcp_path = render_pruned_mcp(store, plan) if with_mcp and (plan or reaudit) else None
+    ws_mcp = repo / ".agents/mcp_config.json"
+    should_unmask = (not feature_enabled(store, "tool_pruning")) and ws_mcp.exists()
+    mcp_path = render_pruned_mcp(store, plan) if with_mcp and (plan or reaudit or should_unmask) else None
     exclude = repo / ".git/info/exclude"
     if exclude.parent.exists():
         cur = exclude.read_text() if exclude.exists() else ""
@@ -528,7 +636,7 @@ def finish_task(store, task_id, success, turns, usage, tools_used, catalog, dige
     store.log("task_end", **rec)
     proposed = []
     if idx >= store.cfg["propose_first_after"] and idx % store.cfg["propose_every"] == 0:
-        proposed = propose(store, task_id, use_llm=bool(store.cfg.get("aux_llm")))
+        proposed = propose(store, task_id, use_llm=feature_enabled(store, "aux_llm"))
         rec["aux_cost"] = sum(r.get("cost", 0) for r in store.telemetry()
                               if r.get("event") == "aux_call" and r.get("task_id") == task_id)
         rec["total_cost"] = round(rec["cost"] + rec["aux_cost"], 1)
@@ -549,9 +657,10 @@ def run_task(store, task, task_id, model=None, effort=None, mode="accept-edits",
     total_usage, tools, errors_all, catalog = Counter(), Counter(), [], []
     redirects = aborts = turns = 0; wall = 0.0; code = 0; response = ""
     iters = max_iterations or (store.cfg["sac_max_iterations"] if regime == "sac" else 6)
+    if not feature_enabled(store, "epoch_resets"): iters = 1
     epoch_tokens = 0
     for epoch in range(iters):
-        state_text, _ = compact_state(store.repo, store.cfg["state_token_cap"])
+        state_text, _ = compact_state(store.repo, store.cfg["state_token_cap"], cfg=store.cfg)
         if regime == "sac":
             prompt = (f"Task: {task}\nSemantic state:\n{state_text}\nDo ONE bounded action batch only. "
                       "Update .sssm/state.md. End with exactly DONE if task complete, else NEXT: <next action>.")
@@ -695,11 +804,7 @@ def coin_enabled(store, no_coin=False):
     """Return True if Lowgrav token coin display is enabled.
     Disabled by CLI --no-coin, env TE_COIN=0/off/false/no, or config coin=false."""
     if no_coin: return False
-    env = os.environ.get("TE_COIN")
-    if env is not None and env.strip().lower() in COIN_OFF_VALUES: return False
-    cfg_val = store.cfg.get("coin", True)
-    if isinstance(cfg_val, str): return cfg_val.strip().lower() not in COIN_OFF_VALUES
-    return bool(cfg_val)
+    return feature_enabled(store, "coin")
 
 def _task_tokens(task):
     usage = task.get("usage") or {}
@@ -875,6 +980,204 @@ def maybe_show_coin(store, no_coin=False):
     s = coin_savings(store)
     print(render_coin(s["session_est"], s["total_est"], color=_use_color(sys.stderr)), file=sys.stderr)
 
+# ---------- Lowgrav settings UI & helpers ----------
+def apply_settings(store, mapping):
+    """Validate known feature keys, update store.cfg, save atomically, preserve other keys."""
+    if not isinstance(mapping, dict):
+        raise ValueError("settings mapping must be a dict")
+    unknown = [k for k in mapping if k not in FEATURES_BY_KEY]
+    if unknown:
+        raise ValueError(f"unknown feature key(s): {', '.join(str(k) for k in unknown)}")
+    parsed = {k: parse_bool(v) for k, v in mapping.items()}
+    store.cfg.update(parsed)
+    store.save_cfg_atomic()
+    return dict(store.cfg)
+
+def reset_settings(store, keys=None):
+    """Reset feature keys (all features if keys is None) to DEFAULTS, preserving other keys."""
+    target = FEATURE_KEYS if keys is None else list(keys)
+    unknown = [k for k in target if k not in FEATURES_BY_KEY]
+    if unknown:
+        raise ValueError(f"unknown feature key(s): {', '.join(str(k) for k in unknown)}")
+    for k in target:
+        store.cfg[k] = DEFAULTS[k]
+    store.save_cfg_atomic()
+    return dict(store.cfg)
+
+def render_settings_html(store, static=False, message=""):
+    """Render self-contained localhost/static HTML settings page. No external resources, no secrets."""
+    coin_svg = render_coin_svg(pixel_size=4).strip()
+    repo_label = html.escape(store.repo.name or "repo", quote=True)
+    msg_html = f'<div class="banner">{html.escape(message, quote=True)}</div>' if message else ""
+    static_banner = (
+        '<div class="banner warn"><strong>Static export (read-only):</strong> '
+        'This file cannot write <code>config.json</code> directly. '
+        'Use the <code>te config set</code> commands below to apply changes.</div>'
+    ) if static else ""
+    rows = []
+    for f in FEATURES:
+        k = f["key"]
+        esc_k = html.escape(k, quote=True)
+        esc_label = html.escape(f["label"], quote=True)
+        esc_desc = html.escape(f["description"], quote=True)
+        esc_impact = html.escape(f["token_impact"], quote=True)
+        default_on = bool(DEFAULTS[k])
+        current_on = feature_enabled(store, k)
+        env_name = f"TE_{k.upper()}"
+        env_val = os.environ.get(env_name)
+        env_active = env_val is not None and env_val.strip().lower() in (BOOL_TRUE | BOOL_FALSE)
+        env_badge = (
+            f' <span class="badge env">env {html.escape(env_name, quote=True)}={html.escape(env_val.strip(), quote=True)}</span>'
+            if env_active else ""
+        )
+        checked = " checked" if current_on else ""
+        disabled = " disabled" if static else ""
+        cli_hint = (
+            f'<div class="cli">Apply via CLI: '
+            f'<code>te config set {esc_k}=true</code> / '
+            f'<code>te config set {esc_k}=false</code></div>'
+        ) if static else ""
+        rows.append(
+            f'<div class="card">'
+            f'<label class="row">'
+            f'<input type="checkbox" name="{esc_k}" value="true"{checked}{disabled}>'
+            f'<span class="meta">'
+            f'<span class="title">{esc_label} <code>{esc_k}</code></span>'
+            f'<span class="desc">{esc_desc}</span>'
+            f'<span class="impact"><strong>Token impact:</strong> {esc_impact}</span>'
+            f'<span class="state">Default: <code>{"true" if default_on else "false"}</code> · '
+            f'Current: <code>{"true" if current_on else "false"}</code>{env_badge}</span>'
+            f'</span>'
+            f'</label>'
+            f'{cli_hint}'
+            f'</div>'
+        )
+    cards_html = "\n".join(rows)
+    if static:
+        body_inner = (
+            f'{cards_html}'
+            f'<div class="footer-cli">Reset all toggles to defaults: <code>te config reset</code></div>'
+        )
+    else:
+        body_inner = (
+            f'<form method="post" action="/save">'
+            f'{cards_html}'
+            f'<div class="actions">'
+            f'<button type="submit" class="primary">Save</button>'
+            f'</div>'
+            f'</form>'
+            f'<div class="actions secondary-actions">'
+            f'<form method="post" action="/reset"><button type="submit">Reset defaults</button></form>'
+            f'<form method="post" action="/shutdown"><button type="submit">Done</button></form>'
+            f'</div>'
+        )
+    return (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>Lowgrav Settings - {repo_label}</title>\n"
+        "<style>\n"
+        ":root { color-scheme: light dark; }\n"
+        "body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.45; }\n"
+        "header { display: flex; align-items: center; gap: 1rem; margin-bottom: 1.25rem; }\n"
+        "header svg { width: 48px; height: 48px; flex: 0 0 auto; }\n"
+        "h1 { margin: 0; font-size: 1.4rem; }\n"
+        ".sub { margin: 0.2rem 0 0; opacity: 0.75; font-size: 0.9rem; }\n"
+        ".banner { padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; border: 1px solid #8884; background: #2a7f6222; }\n"
+        ".banner.warn { background: #d4a01722; border-color: #d4a01788; }\n"
+        ".card { border: 1px solid #8884; border-radius: 8px; padding: 0.85rem 1rem; margin-bottom: 0.75rem; }\n"
+        ".row { display: flex; align-items: flex-start; gap: 0.75rem; cursor: pointer; }\n"
+        ".row input[type=checkbox] { margin-top: 0.25rem; width: 1.1rem; height: 1.1rem; }\n"
+        ".meta { display: flex; flex-direction: column; gap: 0.25rem; }\n"
+        ".title { font-weight: 600; }\n"
+        ".desc, .impact, .state, .cli { font-size: 0.9rem; }\n"
+        ".state { opacity: 0.8; }\n"
+        ".badge.env { padding: 0.1rem 0.35rem; border-radius: 4px; background: #d4a01733; font-size: 0.8rem; }\n"
+        ".cli, .footer-cli { margin-top: 0.45rem; font-size: 0.85rem; opacity: 0.9; }\n"
+        "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }\n"
+        ".actions { display: flex; gap: 0.6rem; margin-top: 1rem; }\n"
+        ".secondary-actions { margin-top: 0.6rem; }\n"
+        "button { padding: 0.5rem 1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; font-size: 0.95rem; }\n"
+        "button.primary { font-weight: 600; }\n"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<header>\n"
+        f"{coin_svg}\n"
+        "<div>\n"
+        f"<h1>Lowgrav Settings ({repo_label})</h1>\n"
+        '<p class="sub">Toggle Economy Gravity features for this repository. Localhost only; paper defaults are unchanged.</p>\n'
+        "</div>\n"
+        "</header>\n"
+        f"{static_banner}\n"
+        f"{msg_html}\n"
+        f"{body_inner}\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+def make_settings_server(store, port=0):
+    """Create a localhost-only ThreadingHTTPServer serving the Lowgrav settings page."""
+    class SettingsHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args): pass
+        def _send_html(self, body, status=200):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ("/", "/index.html"):
+                self._send_html(render_settings_html(store, static=False))
+            else:
+                self._send_html("<h1>404 Not Found</h1>", status=404)
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            length = max(0, min(length, 65536))
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            if path in ("/", "/save"):
+                form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+                updates = {}
+                try:
+                    for k in FEATURE_KEYS:
+                        if k in form:
+                            val = form[k][-1]
+                            updates[k] = parse_bool(val) if val else True
+                        else:
+                            updates[k] = False
+                    apply_settings(store, updates)
+                except ValueError as e:
+                    self._send_html(render_settings_html(store, static=False, message=f"Error: {e}"), status=400)
+                    return
+                self._send_html(render_settings_html(store, static=False, message="Settings saved."))
+            elif path == "/reset":
+                reset_settings(store)
+                self._send_html(render_settings_html(store, static=False, message="Feature toggles reset to defaults."))
+            elif path == "/shutdown":
+                self._send_html(
+                    "<!doctype html><html><head><meta charset='utf-8'><title>Lowgrav Settings</title></head>"
+                    "<body style='font-family:system-ui,sans-serif;max-width:600px;margin:2rem auto;'>"
+                    "<h1>Settings server stopped</h1><p>You may close this tab.</p></body></html>"
+                )
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+            else:
+                self._send_html("<h1>404 Not Found</h1>", status=404)
+
+    class LocalSettingsServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    return LocalSettingsServer(("127.0.0.1", port), SettingsHandler)
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="te", description=__doc__)
     p.add_argument("--repo", default="."); p.add_argument("--state-dir")
@@ -901,7 +1204,9 @@ def main(argv=None):
     s = sub.add_parser("seed-skill"); s.add_argument("text"); s.add_argument("--scope", default="")
     s.add_argument("--confirm", default=""); s.add_argument("--contradict", default="error|failed")
     s.add_argument("--need", default=""); s.add_argument("--high-stakes", action="store_true")
-    s = sub.add_parser("config"); s.add_argument("--set", nargs="*", default=[])
+    s = sub.add_parser("config"); s.add_argument("args", nargs="*"); s.add_argument("--set", nargs="*", default=[])
+    s = sub.add_parser("settings"); s.add_argument("--no-open", action="store_true")
+    s.add_argument("--out", metavar="PATH"); s.add_argument("--port", type=int, default=0)
     a = p.parse_args(argv)
     store = Store(a.repo, a.state_dir)
     if a.cmd == "install": print(json.dumps(install(store), indent=1))
@@ -968,11 +1273,84 @@ def main(argv=None):
             store.save()
         print(sid)
     elif a.cmd == "config":
-        for kv in a.set:
-            k, _, v = kv.partition("=")
-            try: store.cfg[k] = json.loads(v)
-            except json.JSONDecodeError: store.cfg[k] = v
-        store.save(); print(json.dumps(store.cfg, indent=1))
+        def _parse_cfg_val(k, v):
+            if k in FEATURES_BY_KEY: return parse_bool(v)
+            try: return json.loads(v)
+            except json.JSONDecodeError: return v
+        def _fmt_cfg_val(v):
+            if isinstance(v, bool): return "true" if v else "false"
+            if isinstance(v, (dict, list)): return json.dumps(v)
+            return str(v)
+        if a.set:
+            for kv in a.set:
+                if "=" not in kv:
+                    print(f"expected KEY=VALUE, got: {kv}", file=sys.stderr); return 2
+                k, _, v = kv.partition("=")
+                try: store.cfg[k] = _parse_cfg_val(k, v)
+                except ValueError as e: print(str(e), file=sys.stderr); return 2
+            store.save_cfg_atomic()
+            if not a.args:
+                print(json.dumps(store.cfg, indent=1)); return 0
+        if not a.args:
+            print(json.dumps(store.cfg, indent=1)); return 0
+        action, rest = a.args[0], a.args[1:]
+        if action == "list":
+            for f in FEATURES:
+                k = f["key"]
+                cur = "true" if feature_enabled(store, k) else "false"
+                dflt = "true" if DEFAULTS[k] else "false"
+                env_name = f"TE_{k.upper()}"
+                env_val = os.environ.get(env_name)
+                env_note = (f" [env {env_name}={env_val.strip()}]"
+                            if env_val is not None and env_val.strip().lower() in (BOOL_TRUE | BOOL_FALSE) else "")
+                print(f"{k}={cur} (default: {dflt}){env_note}")
+        elif action == "get":
+            if len(rest) != 1:
+                print("usage: te config get KEY", file=sys.stderr); return 2
+            k = rest[0]
+            if k in FEATURES_BY_KEY:
+                print("true" if feature_enabled(store, k) else "false")
+            elif k in store.cfg:
+                print(_fmt_cfg_val(store.cfg[k]))
+            else:
+                print(f"unknown config key: {k}", file=sys.stderr); return 2
+        elif action == "set":
+            if not rest:
+                print("usage: te config set KEY=VALUE ...", file=sys.stderr); return 2
+            updated = []
+            for kv in rest:
+                if "=" not in kv:
+                    print(f"expected KEY=VALUE, got: {kv}", file=sys.stderr); return 2
+                k, _, v = kv.partition("=")
+                try: store.cfg[k] = _parse_cfg_val(k, v)
+                except ValueError as e: print(str(e), file=sys.stderr); return 2
+                updated.append(k)
+            store.save_cfg_atomic()
+            for k in updated: print(f"{k}={_fmt_cfg_val(store.cfg[k])}")
+        elif action == "reset":
+            try: reset_settings(store, keys=rest if rest else None)
+            except ValueError as e: print(str(e), file=sys.stderr); return 2
+            for k in (rest if rest else FEATURE_KEYS):
+                print(f"{k}={_fmt_cfg_val(store.cfg[k])}")
+        else:
+            print(f"unknown config action: {action}", file=sys.stderr); return 2
+    elif a.cmd == "settings":
+        if a.out:
+            out_path = Path(a.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(render_settings_html(store, static=True), encoding="utf-8")
+            print(str(out_path))
+        else:
+            srv = make_settings_server(store, port=a.port)
+            host, port = srv.server_address
+            url = f"http://{host}:{port}/"
+            print(f"Lowgrav settings: {url}", flush=True)
+            if not a.no_open:
+                try: webbrowser.open(url)
+                except Exception: pass
+            try: srv.serve_forever()
+            except KeyboardInterrupt: pass
+            finally: srv.server_close()
     elif a.cmd in ("eval", "report"): print(json.dumps(eval_report(store), indent=1))
     elif a.cmd == "smoke": print(json.dumps(smoke(store, a.live), indent=1))
     return 0
