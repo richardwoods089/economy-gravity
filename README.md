@@ -1,14 +1,14 @@
-# Economy Gravity
+# Lowgrav
 
 **A token economy controller for Antigravity CLI that anyone can download and use.**
 
-Economy Gravity helps coding agents spend fewer tokens without losing track of the work. It watches how Antigravity CLI (`agy`) uses context and tools, compacts long sessions into a small semantic state, learns reusable micro-skills from finished tasks, prunes tools that are never called, and stops failure loops before they burn your budget.
+Lowgrav helps coding agents spend fewer tokens without losing track of the work. It watches how Antigravity CLI (`agy`) uses context and tools, compacts long sessions into a small semantic state, learns reusable micro-skills from finished tasks, prunes tools that are never called, and stops failure loops before they burn your budget.
 
 No account, no API key, and no extra dependencies. It is a single-file, standard-library Python tool that installs into any repository on Linux, macOS, or Windows.
 
 ## What it does
 
-- **Frequent compaction:** Long agent sessions get expensive and lose accuracy. Economy Gravity keeps a bounded semantic state file (`.sssm/state.md`, about 800 tokens) with the goal, progress, next steps, and key facts, then starts fresh sessions from that state instead of dragging the full history along.
+- **Frequent compaction:** Long agent sessions get expensive and lose accuracy. Lowgrav keeps a bounded semantic state file (`.sssm/state.md`, about 800 tokens) with the goal, progress, next steps, and key facts, then starts fresh sessions from that state instead of dragging the full history along.
 - **Learned micro-skills:** When a task finishes, the tool records what worked. Patterns confirmed across multiple tasks become short, always-on rules, but only after human review. Nothing activates unapproved.
 - **Tool pruning:** It censuses your MCP servers and tools, then masks tools that are never called so their schemas stop costing context on every turn. Ever-called tools are never masked, and a re-audit every fifth task unmasks anything that turns out to be needed.
 - **Failure-loop guard:** If the agent repeats the same error or stalls, the guard redirects it once into a fresh invocation with a compacted brief, and aborts if the loop recurs or the turn budget is blown.
@@ -16,7 +16,7 @@ No account, no API key, and no extra dependencies. It is a single-file, standard
 
 ## Who it is for
 
-Anyone using Antigravity CLI who wants lower token bills, longer effective sessions, and fewer stuck loops, whether you are building a side project or running agents all day. If you can paste a link into Antigravity CLI or Gemini chat and say "install this", you can use Economy Gravity.
+Anyone using Antigravity CLI who wants lower token bills, longer effective sessions, and fewer stuck loops, whether you are building a side project or running agents all day. If you can paste a link into Antigravity CLI or Gemini chat and say "install this", you can use Lowgrav.
 
 ## Install
 
@@ -38,12 +38,32 @@ python3 te.py --repo /path/to/your-repo review list   # approve learned micro-sk
 python3 te.py --repo /path/to/your-repo uninstall     # clean rollback
 ```
 
+### Antigravity plugin install
+
+You can also install Lowgrav directly as an Antigravity plugin:
+
+```sh
+agy plugin install https://github.com/richardwoods089/lowgrav
+```
+
+To validate a local checkout from the repository root:
+
+```sh
+agy plugin validate .
+```
+
+Strict mode reports one expected warning for the repo-root `AGENTS.md` kept for the install-this flow; plugin rules live in `rules/AGENTS.md`.
+
+Once installed, Lowgrav appears in the Antigravity App under **Customizations > Installed**.
+
+**Plugin scope:** Installing the plugin in the Antigravity App provides the always-on rules (`rules/AGENTS.md`), lifecycle hooks (`PostToolUse`, `Stop`, `PreInvocation`, `PreToolUse`), the `/lowgrav` skill, and coin/settings/update command guidance. The multi-epoch runner (`python3 te.py --repo <repo> run`) is CLI-only and does not run inside the App. Plugin hook commands run in the plugin folder, and the wrapper resolves the target repo from payload workspace/cwd fields or `LOWGRAV_REPO`/`TE_REPO` (otherwise falling back to `cwd`), so per-repo state is best-effort in the App and exact when installed per-repo via `te.py install`.
+
 ## How it works
 
-Economy Gravity is a black-box controller around `agy`. It never modifies Antigravity itself. It combines two published ideas, adapted to the Antigravity CLI surface:
+Lowgrav is a black-box controller around `agy`. It never modifies Antigravity itself. It combines two published ideas, adapted to the Antigravity CLI surface:
 
 - **TokenEconomizer** (arXiv 2610.22732): experience-driven cost control. Micro-skills are learned from task digests with detector evidence (gamma 0.8 decay, lambda 5 contradiction weight, 3 non-overlapping confirmations, need rate at least 0.4, human review before activation), MCP tools are pruned with periodic re-audit, and a guard redirects or aborts looping runs (turn budget 1.25x P90, strict stall at 2.5x).
-- **You don't need long context** (arXiv 2611.05306): frequent compaction into semantic state preserves accuracy while cutting cost. Economy Gravity defaults to EoCC fresh-session epochs at a 24k-token threshold, with an optional SAC one-action-batch-per-context regime.
+- **You don't need long context** (arXiv 2611.05306): frequent compaction into semantic state preserves accuracy while cutting cost. Lowgrav defaults to EoCC fresh-session epochs at a 24k-token threshold, with an optional SAC one-action-batch-per-context regime.
 
 Under the hood:
 

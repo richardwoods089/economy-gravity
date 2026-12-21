@@ -1,0 +1,44 @@
+{
+  "te-telemetry": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/lowgrav-hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/lowgrav-hook.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "te-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/lowgrav-hook.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/lowgrav-hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

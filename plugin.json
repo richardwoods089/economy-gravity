@@ -1,0 +1,9 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "lowgrav",
+  "version": "1.1.0",
+  "description": "Token economy controller for Antigravity: semantic state compaction, learned micro-skills with human review, failure-loop guard, and local telemetry.",
+  "logo": "assets/lowgrav-coin.svg",
+  "repository": "https://github.com/richardwoods089/lowgrav",
+  "homepage": "https://github.com/richardwoods089/lowgrav"
+}
