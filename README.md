@@ -99,6 +99,7 @@ Paper hyperparameters (gamma, lambda, need rate, turn budget, kappa, re-audit ca
 | `guard_redirects` | `true` | Redirects once into a fresh context when the guard triggers before aborting. | Neutral to saves tokens - a single redirect can recover without restarting from scratch, while immediate abort avoids a retry. |
 | `telemetry` | `true` | Logs local task, hook heartbeat, tool call, and guard events to `telemetry.jsonl`. | Neutral - local disk logging only; no model tokens spent. |
 | `coin` | `true` | Displays the Lowgrav pixel token coin with estimated savings in `te coin` and interactive `te run`/`te finish` stderr. | Neutral - terminal display only; no model tokens spent. |
+| `update_notifications` | `true` | Runs a daily cached GitHub check for newer Lowgrav releases, shows one notice per new version after interactive `te run`/`te finish`, and supports manual `te update-check`. | Neutral - network only; one cached GitHub check per day at most (releases, plus raw fallback only if that fails); no model tokens spent. |
 | `aux_llm` | `false` | Automatically calls `aux_model` during `finish` to propose micro-skills. | Costs tokens - runs the auxiliary model in the background and charges its cost to the triggering task. |
 
 ### CLI parity & environment overrides
@@ -114,7 +115,7 @@ python3 te.py config reset compaction           # reset specific feature toggle(
 python3 te.py config --set coin=false           # legacy flag (still supported)
 ```
 
-Environment overrides take precedence over `config.json`: set `TE_<FEATURE>` (for example `TE_COMPACTION`, `TE_TELEMETRY`, `TE_COIN`, `TE_AUX_LLM`) to `0`/`off`/`false`/`no` to disable or `1`/`on`/`true`/`yes` to enable.
+Environment overrides take precedence over `config.json`: set `TE_<FEATURE>` (for example `TE_COMPACTION`, `TE_TELEMETRY`, `TE_COIN`, `TE_UPDATE_NOTIFICATIONS`, `TE_AUX_LLM`) to `0`/`off`/`false`/`no` to disable or `1`/`on`/`true`/`yes` to enable.
 
 ### Notes
 
@@ -122,6 +123,28 @@ Environment overrides take precedence over `config.json`: set `TE_<FEATURE>` (fo
 - **Guard redirects off (with guard on):** stuck triggers abort immediately in `te run` and terminate in `PreInvocation` instead of redirecting; `PreToolUse` denies plainly once a failure signature reaches `guard_repeat_signature + 2`.
 - **Telemetry off:** `Store.log` becomes a no-op (no heartbeats or events written to `telemetry.jsonl`), which disables local measurement and A/B tracking.
 - **Auxiliary LLM (`aux_llm`):** costs tokens when enabled (charged to the triggering task). Controls automatic proposer calls in `finish`; explicit CLI flags (`propose --llm`, `run --judge-llm`) remain opt-in user actions.
+
+## Update notifications
+
+Version `1.1.0` adds Lowgrav update notifications alongside the token coin and settings UI. Check your installed version any time with `python3 te.py --version`.
+
+- **Daily cached check:** After interactive `te run` and `te finish` (TTY stdout only), Lowgrav checks for newer versions at most once every 24 hours, caching results in `<state-dir>/update-check.json`. It queries the GitHub Releases API first and falls back to reading `VERSION` from raw `te.py` on `main`.
+- **Notify once per version:** When a newer release is found, Lowgrav prints a short update notice (with a mini pixel coin) to `stderr` so JSON `stdout` stays parseable, and records that version so it does not nag again until a newer version ships. Non-TTY/piped commands never check.
+- **Offline and error handling:** Requests are bounded by a 2.5-second timeout per request and never prompt or fail a command. If offline or GitHub is unreachable, `run`/`finish` stays silent and backs off for 24 hours before retrying.
+- **Privacy:** Plain unauthenticated HTTPS requests to GitHub for one cached check per day at most (releases, plus raw fallback only if that fails) with a generic `Lowgrav/<version>` User-Agent header. No telemetry, no auth tokens, and no user, machine, or repository identifiers are sent.
+- **How to update:** Run `git pull` in your clone, or reinstall from `https://github.com/richardwoods089/lowgrav`.
+
+Manual check and opt-out commands:
+
+```sh
+python3 te.py --version                                       # print installed Lowgrav version (1.1.0)
+python3 te.py --repo /path/to/your-repo update-check          # show version status (uses fresh 24h cache)
+python3 te.py --repo /path/to/your-repo update-check --force  # bypass 24h cache and check GitHub now
+python3 te.py --repo /path/to/your-repo config set update_notifications=false
+TE_UPDATE_NOTIFICATIONS=off python3 te.py --repo /path/to/your-repo finish --task-id t1 --success 1
+```
+
+You can also disable automatic notifications in the `te settings` page (`Update Notifications`). Manual `te update-check` still works when automatic notifications are off (printing `notifications off`) and exits `0` even offline.
 
 ## Verify
 

@@ -8,12 +8,12 @@ digests/, scratch/). Generated files inside repo: .agents/rules/token-economizer
 .agents/hooks.json (merged), .agents/mcp_config.json (pruned variant, optional),
 .agents/skills/te-*/SKILL.md (multi-step procedures only), .sssm/state.md.
 """
-import argparse, hashlib, html, json, math, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, webbrowser
+import argparse, hashlib, html, json, math, os, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULTS = {  # paper Appendix C/F defaults, pre-registered, do not tune per repo
     "gamma": 0.8, "lambda": 5.0, "need_rate_min": 0.4, "min_exercised": 4,
     "min_confirms": 3, "beta": 1.25, "budget_percentile": 0.90, "warmup_budget": 30,
@@ -26,7 +26,7 @@ DEFAULTS = {  # paper Appendix C/F defaults, pre-registered, do not tune per rep
     "prune_unused_streak": 5, "aux_model": "gemini-helium-low", "aux_effort": "low", "aux_llm": False,
     "compaction": True, "epoch_resets": True, "micro_skills": True, "tool_pruning": True,
     "failure_loop_guard": True, "guard_redirects": True, "telemetry": True,
-    "coin": True,
+    "coin": True, "update_notifications": True,
     "cost_weights": {"input_tokens": 1.0, "cache_read_tokens": 0.1,
                      "output_tokens": 4.0, "thinking_tokens": 4.0},
 }
@@ -80,6 +80,12 @@ FEATURES = [
         "label": "Lowgrav Token Coin",
         "description": "Displays the Lowgrav pixel token coin with estimated savings in `te coin` and interactive `te run`/`te finish` stderr output.",
         "token_impact": "Neutral - terminal display only; no model tokens spent.",
+    },
+    {
+        "key": "update_notifications",
+        "label": "Update Notifications",
+        "description": "Runs a daily cached GitHub check for newer Lowgrav releases, shows one notice per new version after interactive `te run`/`te finish`, and supports manual `te update-check`.",
+        "token_impact": "Neutral - network only; one cached GitHub check per day at most (releases, plus raw fallback only if that fails); no model tokens spent.",
     },
     {
         "key": "aux_llm",
@@ -980,6 +986,296 @@ def maybe_show_coin(store, no_coin=False):
     s = coin_savings(store)
     print(render_coin(s["session_est"], s["total_est"], color=_use_color(sys.stderr)), file=sys.stderr)
 
+# ---------- Lowgrav update notifications ----------
+UPDATE_REPO_URL = "https://github.com/richardwoods089/lowgrav"
+UPDATE_RELEASES_API_URL = "https://api.github.com/repos/richardwoods089/lowgrav/releases/latest"
+UPDATE_RAW_TE_URL = "https://raw.githubusercontent.com/richardwoods089/lowgrav/main/te.py"
+UPDATE_CHECK_INTERVAL_S = 86400
+UPDATE_TIMEOUT_S = 2.5
+
+def parse_version(v):
+    """Parse a SemVer-ish version string into a comparable tuple, or None if invalid.
+    Strips leading v/V, ignores +build metadata, treats missing numeric parts as 0,
+    and orders prereleases below final releases."""
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if not s:
+        return None
+    if s[0] in ("v", "V"):
+        s = s[1:]
+    if not s:
+        return None
+    s = s.split("+", 1)[0]
+    if not s:
+        return None
+    core, sep, pre = s.partition("-")
+    if sep and not pre:
+        return None
+    core_parts = core.split(".")
+    if not core_parts or any(not re.fullmatch(r"[0-9]+", p) for p in core_parts):
+        return None
+    nums = [int(p) for p in core_parts]
+    while len(nums) < 3:
+        nums.append(0)
+    while len(nums) > 3 and nums[-1] == 0:
+        nums.pop()
+    if not sep:
+        return (tuple(nums), 1, ())
+    pre_parts = pre.split(".")
+    pre_tokens = []
+    for ident in pre_parts:
+        if not ident or not re.fullmatch(r"[0-9A-Za-z-]+", ident):
+            return None
+        if re.fullmatch(r"[0-9]+", ident):
+            pre_tokens.append((0, int(ident)))
+        else:
+            pre_tokens.append((1, ident))
+    return (tuple(nums), 0, tuple(pre_tokens))
+
+def compare_versions(a, b):
+    """Compare two version strings: -1 if a < b, 0 if equal or invalid, 1 if a > b."""
+    pa, pb = parse_version(a), parse_version(b)
+    if pa is None or pb is None:
+        return 0
+    if pa < pb:
+        return -1
+    if pa > pb:
+        return 1
+    return 0
+
+def _http_get_text(url, timeout=UPDATE_TIMEOUT_S):
+    """Plain unauthenticated GET with generic Lowgrav/<version> User-Agent."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"Lowgrav/{VERSION}",
+            "Accept": "application/vnd.github+json",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+def fetch_latest_update():
+    """Fetch latest Lowgrav version from GitHub Releases API, falling back to raw te.py."""
+    release_err = None
+    try:
+        data = json.loads(_http_get_text(UPDATE_RELEASES_API_URL))
+        if not isinstance(data, dict):
+            raise ValueError("release payload is not a JSON object")
+        tag = data.get("tag_name")
+        if not isinstance(tag, str):
+            raise ValueError("release payload missing tag_name")
+        ver = tag.strip()
+        if ver.startswith(("v", "V")):
+            ver = ver[1:]
+        if parse_version(ver) is None:
+            raise ValueError(f"invalid release tag_name: {tag!r}")
+        html_url = data.get("html_url")
+        url = (html_url.strip() if isinstance(html_url, str) and html_url.strip().startswith("https://")
+               else UPDATE_REPO_URL)
+        return {"latest_version": ver, "latest_sha": None, "source": "release", "url": url}
+    except Exception as e:
+        release_err = e
+
+    try:
+        src = _http_get_text(UPDATE_RAW_TE_URL)
+        m = re.search(r'^VERSION\s*=\s*(["\'])([^"\']+)\1', src, re.MULTILINE)
+        if not m:
+            raise ValueError("VERSION assignment not found in raw te.py")
+        ver = m.group(2).strip()
+        if ver.startswith(("v", "V")):
+            ver = ver[1:]
+        if parse_version(ver) is None:
+            raise ValueError(f"invalid VERSION in raw te.py: {m.group(2)!r}")
+        return {"latest_version": ver, "latest_sha": None, "source": "raw", "url": UPDATE_REPO_URL}
+    except Exception as raw_err:
+        raise RuntimeError(f"release check failed ({release_err}); raw fallback failed ({raw_err})") from raw_err
+
+def update_cache_path(store):
+    return store.dir / "update-check.json"
+
+def load_update_cache(store):
+    path = update_cache_path(store)
+    try:
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+def save_update_cache(store, cache):
+    path = update_cache_path(store)
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(cache, indent=1), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+def check_for_update(store, force=False, manual=False, now_ts=None, fetcher=None):
+    """Check for a newer Lowgrav version using a 24-hour cache in store.dir/update-check.json.
+    Never raises; on failure writes last_check for 24-hour backoff and returns error."""
+    now_val = float(time.time() if now_ts is None else now_ts)
+    enabled = feature_enabled(store, "update_notifications")
+    current = VERSION
+    cache = load_update_cache(store)
+
+    def _is_newer(ver):
+        return bool(ver and parse_version(ver) is not None and compare_versions(ver, current) > 0)
+
+    if not manual and not enabled:
+        return {
+            "current": current,
+            "latest_version": cache.get("latest_version"),
+            "update_available": False,
+            "from_cache": False,
+            "checked": False,
+            "error": None,
+            "notifications_enabled": False,
+            "status": "disabled",
+        }
+
+    last_check = cache.get("last_check")
+    cache_fresh = False
+    if (
+        isinstance(last_check, (int, float))
+        and not isinstance(last_check, bool)
+        and math.isfinite(last_check)
+    ):
+        age = now_val - float(last_check)
+        cache_fresh = 0 <= age < UPDATE_CHECK_INTERVAL_S
+    if cache_fresh and not force:
+        latest = cache.get("latest_version")
+        avail = _is_newer(latest)
+        return {
+            "current": current,
+            "latest_version": latest,
+            "update_available": avail,
+            "from_cache": True,
+            "checked": False,
+            "error": None,
+            "notifications_enabled": enabled,
+            "status": "update_available" if avail else ("up_to_date" if latest else "unknown"),
+        }
+
+    fn = fetcher if fetcher is not None else fetch_latest_update
+    try:
+        info = fn()
+        if not isinstance(info, dict):
+            raise ValueError("update fetcher did not return a dict")
+        raw_ver = info.get("latest_version")
+        if not isinstance(raw_ver, str):
+            raise ValueError("update fetcher missing latest_version")
+        latest_ver = raw_ver.strip()
+        if latest_ver.startswith(("v", "V")):
+            latest_ver = latest_ver[1:]
+        if parse_version(latest_ver) is None:
+            raise ValueError(f"invalid latest_version: {raw_ver!r}")
+        new_cache = {
+            "last_check": now_val,
+            "latest_version": latest_ver,
+            "latest_sha": info.get("latest_sha"),
+            "notified_for": cache.get("notified_for"),
+        }
+        if info.get("source"):
+            new_cache["source"] = info["source"]
+        if info.get("url"):
+            new_cache["url"] = info["url"]
+        save_update_cache(store, new_cache)
+        avail = _is_newer(latest_ver)
+        return {
+            "current": current,
+            "latest_version": latest_ver,
+            "update_available": avail,
+            "from_cache": False,
+            "checked": True,
+            "error": None,
+            "notifications_enabled": enabled,
+            "status": "update_available" if avail else "up_to_date",
+        }
+    except Exception as e:
+        prev_latest = cache.get("latest_version")
+        new_cache = {
+            "last_check": now_val,
+            "latest_version": prev_latest,
+            "latest_sha": cache.get("latest_sha"),
+            "notified_for": cache.get("notified_for"),
+        }
+        if cache.get("source"):
+            new_cache["source"] = cache["source"]
+        if cache.get("url"):
+            new_cache["url"] = cache["url"]
+        save_update_cache(store, new_cache)
+        return {
+            "current": current,
+            "latest_version": prev_latest,
+            "update_available": False,
+            "from_cache": False,
+            "checked": True,
+            "error": str(e),
+            "notifications_enabled": enabled,
+            "status": "check_failed",
+        }
+
+def render_update_notice(current, latest, color=False):
+    """Render compact 3-line update notice with mini pixel coin and upgrade hint."""
+    if color:
+        gold = "\033[38;5;220m"
+        bold_gold = "\033[1;38;5;220m"
+        reset = "\033[0m"
+        coin_lines = [
+            f"{gold}\u2584\u2588\u2588\u2588\u2588\u2588\u2584{reset}",
+            f"{gold}\u2588\u2588{reset} {bold_gold}T{reset} {gold}\u2588\u2588{reset}",
+            f"{gold}\u2580\u2588\u2588\u2588\u2588\u2588\u2580{reset}",
+        ]
+        header = f"{bold_gold}LOWGRAV UPDATE AVAILABLE{reset}"
+    else:
+        coin_lines = [
+            "\u2584\u2588\u2588\u2588\u2588\u2588\u2584",
+            "\u2588\u2588 T \u2588\u2588",
+            "\u2580\u2588\u2588\u2588\u2588\u2588\u2580",
+        ]
+        header = "LOWGRAV UPDATE AVAILABLE"
+    lines = [
+        f"{coin_lines[0]}   {header}",
+        f"{coin_lines[1]}   {current} -> {latest}",
+        f"{coin_lines[2]}   Update: git pull, or reinstall from {UPDATE_REPO_URL}",
+    ]
+    return "\n".join(lines)
+
+def maybe_show_update_notice(store, now_ts=None, fetcher=None):
+    """Print one-time Lowgrav update notice to stderr after interactive run/finish.
+    Silent when disabled, non-tty stdout, offline, up to date, or already notified for this version.
+    Never prompts, blocks, or raises."""
+    try:
+        if not feature_enabled(store, "update_notifications"):
+            return False
+        if not getattr(sys.stdout, "isatty", lambda: False)():
+            return False
+        res = check_for_update(store, force=False, manual=False, now_ts=now_ts, fetcher=fetcher)
+        if res.get("error") or not res.get("update_available"):
+            return False
+        latest = res.get("latest_version")
+        if not latest:
+            return False
+        cache = load_update_cache(store)
+        if cache.get("notified_for") == latest:
+            return False
+        print(render_update_notice(res["current"], latest, color=_use_color(sys.stderr)), file=sys.stderr)
+        cache["notified_for"] = latest
+        save_update_cache(store, cache)
+        return True
+    except Exception:
+        return False
+
 # ---------- Lowgrav settings UI & helpers ----------
 def apply_settings(store, mapping):
     """Validate known feature keys, update store.cfg, save atomically, preserve other keys."""
@@ -1180,6 +1476,7 @@ def make_settings_server(store, port=0):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="te", description=__doc__)
+    p.add_argument("--version", action="version", version=f"Lowgrav {VERSION}")
     p.add_argument("--repo", default="."); p.add_argument("--state-dir")
     p.add_argument("--no-coin", action="store_true", help="Disable Lowgrav token coin display")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1188,6 +1485,7 @@ def main(argv=None):
     s = sub.add_parser("smoke"); s.add_argument("--live", action="store_true")
     s = sub.add_parser("hook")
     s = sub.add_parser("coin"); s.add_argument("--no-coin", dest="sub_no_coin", action="store_true"); s.add_argument("--svg", metavar="PATH")
+    s = sub.add_parser("update-check"); s.add_argument("--force", action="store_true", help="Bypass 24-hour update check cache")
     s = sub.add_parser("run"); s.add_argument("task"); s.add_argument("--task-id", default=None)
     s.add_argument("--model"); s.add_argument("--effort"); s.add_argument("--mode", default="accept-edits")
     s.add_argument("--regime", choices=["sac", "eocc"], default="eocc"); s.add_argument("--check-cmd")
@@ -1238,12 +1536,33 @@ def main(argv=None):
         else:
             s = coin_savings(store)
             print(render_coin(s["session_est"], s["total_est"], color=_use_color(sys.stdout)))
+    elif a.cmd == "update-check":
+        res = check_for_update(store, force=a.force, manual=True)
+        latest_txt = res["latest_version"] or "unknown"
+        if res["error"]:
+            status_txt = f"check failed ({res['error']})"
+        elif not res["latest_version"]:
+            status_txt = "check failed (cached; retry with --force)"
+        elif res["update_available"]:
+            status_txt = "update available (cached)" if res["from_cache"] else "update available"
+        else:
+            status_txt = "up to date (cached)" if res["from_cache"] else "up to date"
+        notif_txt = ("on" if res["notifications_enabled"]
+                     else "off (notifications off; enable via settings, te config set update_notifications=true, or unset TE_UPDATE_NOTIFICATIONS)")
+        print(f"current: {res['current']}")
+        print(f"latest: {latest_txt}")
+        print(f"status: {status_txt}")
+        print(f"notifications: {notif_txt}")
+        if res["update_available"]:
+            print(f"update: git pull, or reinstall from {UPDATE_REPO_URL}")
+        return 0
     elif a.cmd == "run":
         no_coin = bool(getattr(a, "no_coin", False) or getattr(a, "sub_no_coin", False))
         tid = a.task_id or f"t-{store.state['tasks_completed'] + 1:04d}"
         print(json.dumps(run_task(store, a.task, tid, a.model, a.effort, a.mode, a.regime,
                                   a.check_cmd, a.max_iterations, a.judge_llm, a.arm), indent=1))
         maybe_show_coin(store, no_coin=no_coin)
+        maybe_show_update_notice(store)
     elif a.cmd == "finish":
         no_coin = bool(getattr(a, "no_coin", False) or getattr(a, "sub_no_coin", False))
         digest = Path(a.digest_file).read_text(errors="ignore") if a.digest_file else ""
@@ -1251,6 +1570,7 @@ def main(argv=None):
                                      {"total_tokens": a.tokens}, {t: 1 for t in a.tools_used}, [],
                                      digest, a.edited_files), indent=1))
         maybe_show_coin(store, no_coin=no_coin)
+        maybe_show_update_notice(store)
     elif a.cmd == "propose": print(json.dumps({"proposed_pending_review": propose(store, "manual", a.llm)}, indent=1))
     elif a.cmd == "review":
         if a.action == "list":

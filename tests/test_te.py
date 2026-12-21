@@ -1,4 +1,4 @@
-import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request
+import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -204,34 +204,36 @@ class T(unittest.TestCase):
     def test_coin_after_finish_stderr_and_tty(self):
         class TtyStringIO(io.StringIO):
             def isatty(self): return True
-        # Non-tty stdout: JSON stdout only, no coin on stderr
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
-                     "finish", "--task-id", "t1", "--success", "1", "--turns", "3", "--tokens", "500"])
-        self.assertEqual(json.loads(out.getvalue())["task_id"], "t1")
-        self.assertEqual(err.getvalue(), "")
-        # TTY stdout + NO_COLOR: JSON stdout parseable, coin on stderr without ANSI
-        out_tty, err_tty = TtyStringIO(), TtyStringIO()
-        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
-             contextlib.redirect_stdout(out_tty), contextlib.redirect_stderr(err_tty):
-            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
-                     "finish", "--task-id", "t2", "--success", "1", "--turns", "3", "--tokens", "500"])
-        self.assertEqual(json.loads(out_tty.getvalue())["task_id"], "t2")
-        self.assertIn("LOWGRAV SAVED", err_tty.getvalue())
-        self.assertNotIn("\033[", err_tty.getvalue())
-        # TTY stdout + --no-coin: suppressed
-        out_off, err_off = TtyStringIO(), TtyStringIO()
-        with contextlib.redirect_stdout(out_off), contextlib.redirect_stderr(err_off):
-            te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
-                     "finish", "--task-id", "t3", "--success", "1", "--turns", "3", "--tokens", "500", "--no-coin"])
-        self.assertEqual(json.loads(out_off.getvalue())["task_id"], "t3")
-        self.assertEqual(err_off.getvalue(), "")
+        with mock.patch.dict(os.environ, {"TE_UPDATE_NOTIFICATIONS": "off"}):
+            # Non-tty stdout: JSON stdout only, no coin on stderr
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                         "finish", "--task-id", "t1", "--success", "1", "--turns", "3", "--tokens", "500"])
+            self.assertEqual(json.loads(out.getvalue())["task_id"], "t1")
+            self.assertEqual(err.getvalue(), "")
+            # TTY stdout + NO_COLOR: JSON stdout parseable, coin on stderr without ANSI
+            out_tty, err_tty = TtyStringIO(), TtyStringIO()
+            with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+                 contextlib.redirect_stdout(out_tty), contextlib.redirect_stderr(err_tty):
+                te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                         "finish", "--task-id", "t2", "--success", "1", "--turns", "3", "--tokens", "500"])
+            self.assertEqual(json.loads(out_tty.getvalue())["task_id"], "t2")
+            self.assertIn("LOWGRAV SAVED", err_tty.getvalue())
+            self.assertNotIn("\033[", err_tty.getvalue())
+            # TTY stdout + --no-coin: suppressed
+            out_off, err_off = TtyStringIO(), TtyStringIO()
+            with contextlib.redirect_stdout(out_off), contextlib.redirect_stderr(err_off):
+                te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                         "finish", "--task-id", "t3", "--success", "1", "--turns", "3", "--tokens", "500", "--no-coin"])
+            self.assertEqual(json.loads(out_off.getvalue())["task_id"], "t3")
+            self.assertEqual(err_off.getvalue(), "")
 
     def test_feature_defaults_and_env_overrides(self):
         expected_keys = (
             "compaction", "epoch_resets", "micro_skills", "tool_pruning",
-            "failure_loop_guard", "guard_redirects", "telemetry", "coin", "aux_llm",
+            "failure_loop_guard", "guard_redirects", "telemetry", "coin",
+            "update_notifications", "aux_llm",
         )
         self.assertEqual(te.FEATURE_KEYS, expected_keys)
         for k in expected_keys:
@@ -448,6 +450,7 @@ class T(unittest.TestCase):
             self.assertTrue(reloaded.cfg["aux_llm"])
             self.assertFalse(reloaded.cfg["compaction"])
             self.assertFalse(reloaded.cfg["coin"])
+            self.assertFalse(reloaded.cfg["update_notifications"])
             self.assertEqual(reloaded.cfg["custom_keep"], 42)
             self.assertNotIn("evil_key", reloaded.cfg)
             # POST /reset restores defaults
@@ -456,6 +459,7 @@ class T(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
             reloaded2 = te.Store(self.repo, str(self.store.dir))
             self.assertTrue(reloaded2.cfg["compaction"])
+            self.assertTrue(reloaded2.cfg["update_notifications"])
             self.assertFalse(reloaded2.cfg["aux_llm"])
             self.assertEqual(reloaded2.cfg["custom_keep"], 42)
             # POST /shutdown stops server cleanly
@@ -517,5 +521,350 @@ class T(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             rc = te.main(base_args + ["get", "bogus_key"])
         self.assertEqual(rc, 2)
+
+    def test_version_parse_and_compare(self):
+        # v prefix, numeric compare, missing patch, build metadata, prerelease ordering
+        self.assertEqual(te.compare_versions("v1.2.3", "1.2.3"), 0)
+        self.assertEqual(te.compare_versions("V1.2.3", "1.2.3"), 0)
+        self.assertEqual(te.compare_versions("1.10", "1.9"), 1)
+        self.assertEqual(te.compare_versions("1.9", "1.10"), -1)
+        self.assertEqual(te.compare_versions("1.1", "1.1.0"), 0)
+        self.assertEqual(te.compare_versions("1", "1.0.0"), 0)
+        self.assertEqual(te.compare_versions("1.1.0-alpha", "1.1.0"), -1)
+        self.assertEqual(te.compare_versions("1.1.0", "1.1.0-alpha"), 1)
+        self.assertEqual(te.compare_versions("1.1.0-1", "1.1.0-alpha"), -1)
+        self.assertEqual(te.compare_versions("1.1.0-alpha.2", "1.1.0-alpha.10"), -1)
+        self.assertEqual(te.compare_versions("1.1.0-alpha", "1.1.0-alpha.1"), -1)
+        self.assertEqual(te.compare_versions("1.1.0-alpha", "1.1.0-beta"), -1)
+        self.assertEqual(te.compare_versions("1.1.0+build.123", "1.1.0"), 0)
+        self.assertEqual(te.compare_versions("v1.1.0-rc.1+sha.abc", "1.1.0-rc.1"), 0)
+        # Invalid inputs handled safely without raising
+        for bad in (None, 42, "", "   ", "v", "not-a-version", "1.2.x", "1..2", "1.2.3-", "1.2.3-bad..id"):
+            self.assertIsNone(te.parse_version(bad), f"expected None for {bad!r}")
+            self.assertEqual(te.compare_versions(bad, "1.1.0"), 0)
+            self.assertEqual(te.compare_versions("1.1.0", bad), 0)
+            self.assertEqual(te.compare_versions(bad, bad), 0)
+
+    def test_fetch_latest_update_release_fallback_and_http_headers(self):
+        # 1) Releases JSON success
+        release_payload = json.dumps({
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/richardwoods089/lowgrav/releases/tag/v1.2.0",
+        })
+        with mock.patch.object(te, "_http_get_text", return_value=release_payload) as m_get:
+            info = te.fetch_latest_update()
+        self.assertEqual(info["latest_version"], "1.2.0")
+        self.assertIsNone(info["latest_sha"])
+        self.assertEqual(info["source"], "release")
+        self.assertEqual(info["url"], "https://github.com/richardwoods089/lowgrav/releases/tag/v1.2.0")
+        m_get.assert_called_once_with(te.UPDATE_RELEASES_API_URL)
+
+        # 2) Fallback to raw te.py when releases API raises
+        raw_src = '#!/usr/bin/env python3\nVERSION = "1.3.0"\nDEFAULTS = {}\n'
+        def _side_effect(url):
+            if url == te.UPDATE_RELEASES_API_URL:
+                raise urllib.error.URLError("404 no release")
+            return raw_src
+        with mock.patch.object(te, "_http_get_text", side_effect=_side_effect):
+            info_raw = te.fetch_latest_update()
+        self.assertEqual(info_raw["latest_version"], "1.3.0")
+        self.assertIsNone(info_raw["latest_sha"])
+        self.assertEqual(info_raw["source"], "raw")
+        self.assertEqual(info_raw["url"], te.UPDATE_REPO_URL)
+
+        # 3) Both fail -> raises
+        with mock.patch.object(te, "_http_get_text", side_effect=OSError("offline")):
+            with self.assertRaises(RuntimeError):
+                te.fetch_latest_update()
+
+        # 4) Verify User-Agent, Accept, GET method, no Authorization, and timeout via urlopen
+        captured = {}
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"tag_name":"v1.4.0"}'
+        def _fake_urlopen(req, timeout=None):
+            captured["req"] = req
+            captured["timeout"] = timeout
+            return _FakeResp()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+            text = te._http_get_text(te.UPDATE_RELEASES_API_URL)
+        self.assertIn("v1.4.0", text)
+        self.assertEqual(captured["timeout"], te.UPDATE_TIMEOUT_S)
+        req = captured["req"]
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("User-agent"), f"Lowgrav/{te.VERSION}")
+        self.assertEqual(req.get_header("Accept"), "application/vnd.github+json")
+        self.assertIsNone(req.get_header("Authorization"))
+
+    def test_update_cache_freshness_stale_and_force(self):
+        # Missing or corrupt cache returns {}
+        self.assertEqual(te.load_update_cache(self.store), {})
+        te.update_cache_path(self.store).write_text("{corrupt json", encoding="utf-8")
+        self.assertEqual(te.load_update_cache(self.store), {})
+
+        calls = []
+        def _fetcher():
+            calls.append(1)
+            return {"latest_version": "1.2.0", "latest_sha": None, "source": "release", "url": te.UPDATE_REPO_URL}
+
+        t0 = 1_700_000_000.0
+        r1 = te.check_for_update(self.store, now_ts=t0, fetcher=_fetcher)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(r1["checked"])
+        self.assertFalse(r1["from_cache"])
+        self.assertTrue(r1["update_available"])
+        self.assertEqual(r1["latest_version"], "1.2.0")
+
+        # Fresh cache (< 86400s): zero fetcher calls
+        r2 = te.check_for_update(self.store, now_ts=t0 + 3600, fetcher=_fetcher)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(r2["from_cache"])
+        self.assertFalse(r2["checked"])
+        self.assertTrue(r2["update_available"])
+
+        # Force bypasses fresh cache
+        r3 = te.check_for_update(self.store, force=True, now_ts=t0 + 3605, fetcher=_fetcher)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(r3["from_cache"])
+        self.assertTrue(r3["checked"])
+
+        # Stale cache (>= 86400s): calls fetcher again
+        r4 = te.check_for_update(self.store, now_ts=t0 + 3605 + 86400, fetcher=_fetcher)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(r4["from_cache"])
+        self.assertTrue(r4["checked"])
+
+        # Future last_check (clock skew, negative age): must not count as fresh
+        t_skew = t0 + 3605 + 86400 + 100
+        te.save_update_cache(self.store, {
+            "last_check": t_skew + 3600.0,
+            "latest_version": "1.2.0",
+            "latest_sha": None,
+            "notified_for": None,
+        })
+        r5 = te.check_for_update(self.store, now_ts=t_skew, fetcher=_fetcher)
+        self.assertEqual(len(calls), 4)
+        self.assertFalse(r5["from_cache"])
+        self.assertTrue(r5["checked"])
+
+    def test_update_notify_once_per_version_and_renotify_on_newer(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self): return True
+
+        version_box = {"ver": "1.2.0"}
+        calls = []
+        def _fetcher():
+            calls.append(version_box["ver"])
+            return {"latest_version": version_box["ver"], "latest_sha": None, "source": "release", "url": te.UPDATE_REPO_URL}
+
+        t0 = 1_700_000_000.0
+        # Non-tty stdout: silent and zero fetcher calls
+        out_plain, err_plain = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_plain), contextlib.redirect_stderr(err_plain):
+            te.maybe_show_update_notice(self.store, now_ts=t0, fetcher=_fetcher)
+        self.assertEqual(err_plain.getvalue(), "")
+        self.assertEqual(len(calls), 0)
+
+        # First TTY call: notifies once for 1.2.0
+        out1, err1 = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+             contextlib.redirect_stdout(out1), contextlib.redirect_stderr(err1):
+            te.maybe_show_update_notice(self.store, now_ts=t0, fetcher=_fetcher)
+        self.assertIn("LOWGRAV UPDATE AVAILABLE", err1.getvalue())
+        self.assertIn(f"{te.VERSION} -> 1.2.0", err1.getvalue())
+        self.assertEqual(te.load_update_cache(self.store).get("notified_for"), "1.2.0")
+
+        # Second TTY call (cached) and third TTY call (stale, still 1.2.0): silent
+        out2, err2 = TtyStringIO(), TtyStringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            te.maybe_show_update_notice(self.store, now_ts=t0 + 100, fetcher=_fetcher)
+        self.assertEqual(err2.getvalue(), "")
+        out3, err3 = TtyStringIO(), TtyStringIO()
+        with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+            te.maybe_show_update_notice(self.store, now_ts=t0 + 90000, fetcher=_fetcher)
+        self.assertEqual(err3.getvalue(), "")
+        self.assertEqual(len(calls), 2)
+
+        # Newer version 1.3.0 after cache expires: notifies again
+        version_box["ver"] = "1.3.0"
+        out4, err4 = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+             contextlib.redirect_stdout(out4), contextlib.redirect_stderr(err4):
+            te.maybe_show_update_notice(self.store, now_ts=t0 + 180000, fetcher=_fetcher)
+        self.assertIn("LOWGRAV UPDATE AVAILABLE", err4.getvalue())
+        self.assertIn(f"{te.VERSION} -> 1.3.0", err4.getvalue())
+        self.assertEqual(te.load_update_cache(self.store).get("notified_for"), "1.3.0")
+
+    def test_update_toggle_off_makes_zero_network_calls(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self): return True
+
+        fetcher = mock.Mock(side_effect=AssertionError("fetcher must not be called when disabled"))
+        # Disabled via env
+        out, err = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"TE_UPDATE_NOTIFICATIONS": "off"}), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            res = te.check_for_update(self.store, manual=False, fetcher=fetcher)
+            te.maybe_show_update_notice(self.store, fetcher=fetcher)
+        self.assertFalse(res["notifications_enabled"])
+        self.assertFalse(res["checked"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(err.getvalue(), "")
+        fetcher.assert_not_called()
+
+        # Disabled via config
+        self.store.cfg["update_notifications"] = False
+        self.store.save_cfg_atomic()
+        out2, err2 = TtyStringIO(), TtyStringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            res2 = te.check_for_update(self.store, manual=False, fetcher=fetcher)
+            te.maybe_show_update_notice(self.store, fetcher=fetcher)
+        self.assertFalse(res2["notifications_enabled"])
+        self.assertFalse(res2["checked"])
+        self.assertEqual(err2.getvalue(), "")
+        fetcher.assert_not_called()
+
+    def test_update_offline_silent_and_backoff_cache(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self): return True
+
+        # Seed prior cached state to verify preservation on failure
+        te.save_update_cache(self.store, {
+            "last_check": 100.0,
+            "latest_version": "1.1.0",
+            "latest_sha": None,
+            "notified_for": "1.1.0",
+        })
+        fetcher = mock.Mock(side_effect=urllib.error.URLError("offline"))
+        t_fail = 100.0 + 90000.0
+        out, err = TtyStringIO(), TtyStringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            te.maybe_show_update_notice(self.store, now_ts=t_fail, fetcher=fetcher)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(fetcher.call_count, 1)
+        cached = te.load_update_cache(self.store)
+        self.assertEqual(cached["last_check"], t_fail)
+        self.assertEqual(cached["latest_version"], "1.1.0")
+        self.assertEqual(cached["notified_for"], "1.1.0")
+        # Subsequent call within 24h backs off (no second fetcher call)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            te.maybe_show_update_notice(self.store, now_ts=t_fail + 60.0, fetcher=fetcher)
+        self.assertEqual(fetcher.call_count, 1)
+
+    def test_render_update_notice_plain_and_color(self):
+        plain = te.render_update_notice("1.1.0", "1.2.0", color=False)
+        lines = plain.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("\u2588", plain)
+        self.assertIn("T", lines[1])
+        self.assertIn("LOWGRAV UPDATE AVAILABLE", plain)
+        self.assertIn("1.1.0 -> 1.2.0", plain)
+        self.assertIn("git pull", plain)
+        self.assertIn(te.UPDATE_REPO_URL, plain)
+        self.assertNotIn("\033[", plain)
+
+        colored = te.render_update_notice("1.1.0", "1.2.0", color=True)
+        self.assertIn("\033[38;5;220m", colored)
+        self.assertIn("\033[0m", colored)
+        self.assertIn("LOWGRAV UPDATE AVAILABLE", colored)
+        self.assertIn("1.1.0 -> 1.2.0", colored)
+
+    def test_manual_update_check_cli_force_toggle_off_and_offline(self):
+        base = ["--repo", str(self.repo), "--state-dir", str(self.store.dir), "update-check"]
+        newer = {"latest_version": "1.2.0", "latest_sha": None, "source": "release", "url": te.UPDATE_REPO_URL}
+        with mock.patch.object(te, "fetch_latest_update", return_value=newer) as m_fetch:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = te.main(base + ["--force"])
+        self.assertEqual(rc, 0)
+        txt = out.getvalue()
+        self.assertIn(f"current: {te.VERSION}", txt)
+        self.assertIn("latest: 1.2.0", txt)
+        self.assertIn("update available", txt)
+        self.assertIn("notifications: on", txt)
+        self.assertIn("git pull", txt)
+        self.assertIn(te.UPDATE_REPO_URL, txt)
+        self.assertEqual(m_fetch.call_count, 1)
+
+        # Without --force, uses fresh cache (no network call)
+        with mock.patch.object(te, "fetch_latest_update", side_effect=AssertionError("should use cache")):
+            out_cached = io.StringIO()
+            with contextlib.redirect_stdout(out_cached):
+                rc = te.main(base)
+        self.assertEqual(rc, 0)
+        self.assertIn("latest: 1.2.0", out_cached.getvalue())
+
+        # Toggle off via env still runs manual update-check and prints explicit notifications off
+        same = {"latest_version": te.VERSION, "latest_sha": None, "source": "release", "url": te.UPDATE_REPO_URL}
+        with mock.patch.dict(os.environ, {"TE_UPDATE_NOTIFICATIONS": "off"}), \
+             mock.patch.object(te, "fetch_latest_update", return_value=same) as m_fetch2:
+            out_off = io.StringIO()
+            with contextlib.redirect_stdout(out_off):
+                rc = te.main(base + ["--force"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_fetch2.call_count, 1)
+        self.assertIn("up to date", out_off.getvalue())
+        self.assertIn("notifications off", out_off.getvalue().lower())
+
+        # Offline manual check exits 0 and reports check failed
+        fresh_state = Path(self.tmp.name) / "state_offline"
+        with mock.patch.object(te, "fetch_latest_update", side_effect=OSError("no route")):
+            out_err = io.StringIO()
+            with contextlib.redirect_stdout(out_err):
+                rc = te.main(["--repo", str(self.repo), "--state-dir", str(fresh_state), "update-check", "--force"])
+        self.assertEqual(rc, 0)
+        self.assertIn("latest: unknown", out_err.getvalue())
+        self.assertIn("check failed", out_err.getvalue())
+
+    def test_update_notifications_settings_registry_and_config_list(self):
+        self.assertIn("update_notifications", te.FEATURES_BY_KEY)
+        self.assertTrue(te.DEFAULTS["update_notifications"])
+        self.assertEqual(te.FEATURES_BY_KEY["update_notifications"]["label"], "Update Notifications")
+        html_page = te.render_settings_html(self.store)
+        self.assertIn("update_notifications", html_page)
+        self.assertIn("Update Notifications", html_page)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir), "config", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("update_notifications=true (default: true)", out.getvalue())
+
+    def test_update_notice_after_finish_tty_integration(self):
+        class TtyStringIO(io.StringIO):
+            def isatty(self): return True
+
+        newer = {"latest_version": "1.2.5", "latest_sha": None, "source": "release", "url": te.UPDATE_REPO_URL}
+        out, err = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+             mock.patch.object(te, "fetch_latest_update", return_value=newer), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                          "finish", "--task-id", "t-upd-1", "--success", "1", "--turns", "2", "--tokens", "400"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["task_id"], "t-upd-1")
+        self.assertIn("LOWGRAV UPDATE AVAILABLE", err.getvalue())
+        self.assertIn(f"{te.VERSION} -> 1.2.5", err.getvalue())
+        self.assertIn(te.UPDATE_REPO_URL, err.getvalue())
+
+        # Second interactive finish for same version does not nag again
+        out2, err2 = TtyStringIO(), TtyStringIO()
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), \
+             mock.patch.object(te, "fetch_latest_update", side_effect=AssertionError("cached")), \
+             contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            rc2 = te.main(["--repo", str(self.repo), "--state-dir", str(self.store.dir),
+                           "finish", "--task-id", "t-upd-2", "--success", "1", "--turns", "2", "--tokens", "400"])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(out2.getvalue())["task_id"], "t-upd-2")
+        self.assertNotIn("LOWGRAV UPDATE AVAILABLE", err2.getvalue())
+
+    def test_cli_version_flag(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                te.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("1.1.0", out.getvalue())
+        self.assertIn("Lowgrav", out.getvalue())
 
 if __name__ == "__main__": unittest.main()
